@@ -52,6 +52,12 @@ cd saby-tools
 с флагом `-Cursor`/`--cursor` прописывает три сервера в `~/.cursor/mcp.json` (старый файл сохраняется как `.bak`,
 чужие серверы не трогаются) и запускает `saby-tools doctor`.
 
+Установщик также кладёт правила качества кода Saby (навык `saby-code-quality`, источник — `skills/saby-code-quality/SKILL.md`)
+в `~/.cursor/skills/saby-code-quality/` (Windows: `%USERPROFILE%\.cursor\skills\saby-code-quality\`): Cursor подхватывает
+пользовательские навыки оттуда сам. Файл, который вы правили вручную, не перезаписывается (скрипт скажет об этом);
+заменить с копией `.bak-<время>`: `python tools/install_skills.py --force`. Обновлённая версия из репозитория
+подтягивается повторным запуском установщика.
+
 После установки перезапустите Cursor. При первом вызове задач Saby может прийти SMS:
 ассистент спросит код и вызовет `confirm_auth_code`.
 
@@ -214,6 +220,7 @@ tools/                       saby_tools.py (CLI), jenkins_mcp.py (клиент J
 saby-mcp/                    MCP-сервер задач Saby (копия YaleRU/saby-mcp, см. SOURCE.md)
 vpn/linux/                   saby-vpn.sh, connect.py
 vpn/windows/                 saby-vpn.ps1
+skills/                      навыки для ИИ-агентов (saby-code-quality), ставятся в ~/.cursor/skills
 config/                      примеры config.env / secrets.env без значений
 tests/                       тесты без сети
 AGENTS.md                    правила для ИИ-агентов

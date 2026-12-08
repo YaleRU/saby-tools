@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import jenkins_mcp  # noqa: E402
 import jenkins_wait  # noqa: E402
+import install_skills  # noqa: E402
 import sabycfg  # noqa: E402
 import saby_tools  # noqa: E402
 
@@ -168,6 +169,57 @@ class McpConfigTests(unittest.TestCase):
             self.assertIn("other", data["mcpServers"])
             self.assertIn("jenkins", data["mcpServers"])
             self.assertTrue(backup.exists())
+
+
+class InstallSkillsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        self.src = install_skills.REPO_SKILLS / "saby-code-quality"
+        self.dest = self.home / ".cursor" / "skills" / "saby-code-quality" / "SKILL.md"
+        self.root = self.home / ".cursor" / "skills"
+
+    def test_source_has_matching_frontmatter(self):
+        head = (self.src / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
+        self.assertIn("name: saby-code-quality", head)
+        self.assertIn("description:", head)
+
+    def test_install_copies_and_rerun_is_unchanged(self):
+        self.assertEqual(install_skills.install_skill(self.src, self.root), "installed")
+        self.assertEqual(self.dest.read_bytes(), (self.src / "SKILL.md").read_bytes())
+        self.assertEqual(install_skills.install_skill(self.src, self.root), "unchanged")
+
+    def test_user_edit_is_not_overwritten(self):
+        install_skills.install_skill(self.src, self.root)
+        self.dest.write_text("my edit", encoding="utf-8")
+        self.assertEqual(install_skills.install_skill(self.src, self.root), "skipped")
+        self.assertEqual(self.dest.read_text(encoding="utf-8"), "my edit")
+
+    def test_foreign_existing_file_is_not_overwritten(self):
+        self.dest.parent.mkdir(parents=True)
+        self.dest.write_text("foreign", encoding="utf-8")
+        self.assertEqual(install_skills.install_skill(self.src, self.root), "skipped")
+        self.assertEqual(self.dest.read_text(encoding="utf-8"), "foreign")
+
+    def test_force_makes_backup(self):
+        self.dest.parent.mkdir(parents=True)
+        self.dest.write_text("foreign", encoding="utf-8")
+        self.assertEqual(install_skills.install_skill(self.src, self.root, force=True), "replaced")
+        backups = list(self.dest.parent.glob("SKILL.md.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "foreign")
+        self.assertEqual(self.dest.read_bytes(), (self.src / "SKILL.md").read_bytes())
+
+    def test_old_installed_version_is_updated(self):
+        with tempfile.TemporaryDirectory() as t:
+            old = Path(t) / "saby-code-quality"
+            old.mkdir()
+            (old / "SKILL.md").write_text("v1", encoding="utf-8")
+            install_skills.install_skill(old, self.root)
+            (old / "SKILL.md").write_text("v2", encoding="utf-8")
+            self.assertEqual(install_skills.install_skill(old, self.root), "updated")
+            self.assertEqual(self.dest.read_text(encoding="utf-8"), "v2")
 
 
 if __name__ == "__main__":

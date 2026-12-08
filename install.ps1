@@ -43,6 +43,10 @@ if (Test-Path $ca) { Write-Host "уже есть" } else {
     if ($LASTEXITCODE -ne 0) { Write-Host "не скачан (нужен VPN). Позже: saby-tools ca-fetch" }
 }
 
+Step "Навыки для ИИ-агента (%USERPROFILE%\.cursor\skills: правила качества кода Saby)"
+uv run --no-project --python 3.13 python (Join-Path $Root "tools\install_skills.py")
+if ($LASTEXITCODE -ne 0) { Write-Host "Навыки не установлены — см. сообщение выше." -ForegroundColor Yellow }
+
 Step "Конфиг MCP-клиента"
 if ($Cursor) { & $st mcp-config --client cursor --write }
 else { Write-Host "Посмотреть: saby-tools mcp-config   Записать в Cursor: saby-tools mcp-config --client cursor --write" }
