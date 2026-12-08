@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Обёртка: запускает tools/saby_tools.py через uv (системный Python не нужен).
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+exec uv run --no-project --quiet --python "${SABY_MCP_PYTHON:-3.13}" "$ROOT/tools/saby_tools.py" "$@"
