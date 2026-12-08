@@ -112,7 +112,7 @@ saby-tools ca-fetch
 ### Windows
 
 Подключайтесь как обычно — OpenVPN Connect, код вводится в его окне. Если нужен ещё и второй туннель
-(Happ и т.п.), используйте DualVpn (`ea.rodionov1/dual-vpn` на git.sbis.ru). Проверка и запуск:
+(Happ и т.п.), используйте клиент, который разводит маршруты и DNS двух туннелей. Проверка и запуск:
 
 ```powershell
 saby-vpn status     # DNS и порт 443 у ci-platform.sbis.ru и s.tensor.ru

@@ -8,8 +8,8 @@
     status   — проверяет DNS и порт 443 у ci-platform.sbis.ru и s.tensor.ru
     connect  — запускает DualVpn (если задан путь DUALVPN_EXE или он лежит рядом),
                иначе OpenVPN Connect, и ждёт, пока корпоративная сеть станет доступна
-  Если одновременно нужен другой VPN/прокси (Happ и т.п.), используйте DualVpn
-  (репозиторий ea.rodionov1/dual-vpn на git.sbis.ru): он разводит маршруты и DNS двух туннелей.
+  Если одновременно нужен другой VPN/прокси (Happ и т.п.), используйте DualVpn,
+  если он у вас есть: он разводит маршруты и DNS двух туннелей.
 
 .EXAMPLE
   saby-vpn status
