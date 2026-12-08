@@ -22,6 +22,7 @@ optional and requires a bearer token.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import json
@@ -30,6 +31,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, MutableMapping
@@ -141,6 +143,47 @@ MAX_ACTIVE_TASK_PAGES = 10
 
 INTERNAL_METHODS = INTERNAL_METHODS | PLAN_METHODS
 
+# ---- dialog threads and merge requests (from the web UI recording of «Диалоги» and «Задачи в работе») ----
+
+MESSAGE_LIST_METHOD = "Message.List"
+ATTACH_LIST_METHOD = "СлужЗап.AttachList"
+MR_READ_METHOD = "MergeRequest.ReadByExternalDocVersion"
+MR_DESCRIPTION_METHOD = "MergeRequest.GetDescriptionByVersion"
+# Despite «Change» in the name, the web page calls it on just opening an MR card; it returns the
+# milestone name for a repository and the MR document version and changes nothing visible.
+MR_MILESTONE_METHOD = "MergeRequest.ChangeMileNameByVerId"
+MR_CHECK_BRANCHES_METHOD = "MergeRequest.CheckBranches"
+MR_CREATE_METHOD = "MergeRequest.CreateRequests"
+LINKED_DOC_METHOD = "Документ.CreateLinkedDocument"
+TASK_CARD_METHOD = "СлужЗап.ПрочитатьДляУчастника"
+MR_READ_METHODS = frozenset(
+    {ATTACH_LIST_METHOD, MR_READ_METHOD, MR_DESCRIPTION_METHOD, MR_MILESTONE_METHOD, MR_CHECK_BRANCHES_METHOD}
+)
+# Methods that change Saby or GitLab, or open a task card for a participant. They are sent only from
+# create_merge_request inside SabyClient.call_write, never through SabyClient.call.
+MR_WRITE_METHODS = frozenset({TASK_CARD_METHOD, LINKED_DOC_METHOD, MR_CREATE_METHOD})
+# «Веха.НайтиВехиДокумента» reads the milestones of a document. «Веха.ЗаписатьВехуДокумента» replaces the
+# set of milestones of a document; it is sent only from add_task_to_milestone, with confirm=true.
+MILESTONE_DOC_READ_METHOD = "Веха.НайтиВехиДокумента"
+MILESTONE_DOC_WRITE_METHOD = "Веха.ЗаписатьВехуДокумента"
+MILESTONE_WRITE_METHODS = frozenset({MILESTONE_DOC_WRITE_METHOD})
+WRITE_METHODS = MR_WRITE_METHODS | MILESTONE_WRITE_METHODS
+AUTOMERGE_METHODS = frozenset({MR_CHECK_BRANCHES_METHOD, MR_CREATE_METHOD})
+MESSAGE_SERVICE_METHODS = frozenset({DIALOG_LIST_METHOD, MESSAGE_LIST_METHOD})
+INTERNAL_METHODS = INTERNAL_METHODS | {MESSAGE_LIST_METHOD, MILESTONE_DOC_READ_METHOD} | MR_READ_METHODS | WRITE_METHODS
+MESSAGE_PAGE_SIZE = 20
+MAX_MESSAGES = 200
+MAX_MESSAGE_PAGES = 12
+DEFAULT_MESSAGE_CHARS = 4000
+MAX_MESSAGE_CHARS = 20000
+DEFAULT_MR_PROJECT = "saby/wasaby-controls"
+# «Merge request» linked document as the task card creates it (Документ.CreateLinkedDocument «Params»).
+MR_REGULATION_ID = "f3384eb8-bc07-11e4-8552-00505691577e"
+MR_REGULATION_NAME = "Merge request"
+MR_VISUAL_ID = "0b6bcbcf-aef7-4d5b-9375-2445b94a989e"
+MR_DOC_TYPE = "MergeRequest"
+MR_VERSION_TRIES = 4
+
 READ_ONLY_METHODS = frozenset(
     {
         "СБИС.Аутентифицировать",
@@ -154,6 +197,9 @@ READ_ONLY_METHODS = frozenset(
         DIALOG_LIST_METHOD,
         CALENDAR_LIST_METHOD,
         *PLAN_METHODS,
+        MESSAGE_LIST_METHOD,
+        MILESTONE_DOC_READ_METHOD,
+        *MR_READ_METHODS,
     }
 )
 AUTH_METHODS = frozenset(
@@ -207,6 +253,22 @@ CALENDAR_CAVEAT = (
     "вид «Дни»). Метод не входит в публичное API Saby и может измениться. Время — по часам Saby (Москва, UTC+3). "
     "Календарь включает подписки, например дежурства; mine показывает, что календарь принадлежит вам. "
     "Ссылка собрана как opendoc.html?guid=<документ>, как у задач; у событий без документа её нет."
+)
+
+MESSAGES_CAVEAT = (
+    "Переписка взята внутренним методом веб-интерфейса «Message.List» на /msg/service/ (тот же вызов, что делает "
+    "страница диалога). Метод не входит в публичное API Saby и может измениться. Сервер не вызывает "
+    "«PublicMsgApi.СПометитьДиалогПрочитанным», который страница шлёт при открытии диалога, и ничего не отправляет. "
+    "read_by_me — флаг readIsMy из ответа. Текст — без оформления, файлы только перечислены, не скачиваются."
+)
+MR_CAVEAT = (
+    "Шаги повторяют карточку задачи: связанный документ «Merge request» (Документ.CreateLinkedDocument), версия его "
+    "файла merge request.xml (СлужЗап.AttachList), MergeRequest.GetDescriptionByVersion, "
+    "MergeRequest.ChangeMileNameByVerId, MergeRequest.CheckBranches и MergeRequest.CreateRequests. "
+    "Это внутренние методы веб-интерфейса, они могут измениться. Заголовок и веху Saby считает по документу «Merge "
+    "request», поэтому без такого документа их видно только после его создания. existing_merge_requests берётся из "
+    "ДокументРасширение.Параметры (MergeRequestN); сразу после создания MR Saby может их туда ещё не записать, "
+    "поэтому пустой список не гарантирует, что MR по документу нет — проверьте карточку документа."
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -604,6 +666,10 @@ class SabyConfig:
     @property
     def message_url(self) -> str:
         return f"{self.base_url}/msg/service/"
+
+    @property
+    def automerge_url(self) -> str:
+        return f"{self.base_url}/automerge-facade/service/"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> SabyConfig:
@@ -1496,6 +1562,211 @@ def dialog_view(row: Mapping[str, Any], *, base_url: str, snippet_chars: int) ->
     }
 
 
+def message_list_params(theme: str, limit: int, position: Any = None) -> dict[str, Any]:
+    """Parameters of «Message.List» as the dialog page sends them, newest messages first.
+
+    Older pages: Навигация.Position is a record {cursor: <cursor of the oldest row>} with format id f=1,
+    the same shape as MessageDialogs.List.
+    """
+
+    flt_fields: list[tuple[Any, str, Any]] = [
+        ("Логическое", "appendLikes", True),
+        ("Строка", "fromTheme", theme),
+        ("Логическое", "getInterviewData", True),
+        ("Логическое", "hiddenServiceMessages", False),
+        ("Логическое", "isGroupServiceMessages", True),
+        ("Строка", "markText", None),
+        ("Строка", "order", "desc"),
+        ("Строка", "orderField", "datetime"),
+        ("Строка", "personsData", "cache"),
+        ("Строка", "scrollDirection", "up"),
+        ("Строка", "search", None),
+        ("Строка", "searchParamsContact", None),
+        ("Строка", "searchParamsReceiver", None),
+        ("Строка", "searchParamsSender", None),
+        ("Логическое", "showHidden", False),
+        ("Логическое", "textAsTemplate", True),
+        ("Логическое", "textToViewModel", True),
+    ]
+    record: Any = None
+    if position:
+        record = {"d": [position], "s": [_field("JSON-объект", "cursor")], "_type": "record", "f": 1}
+    return {
+        "Фильтр": {
+            "d": [value for _t, _n, value in flt_fields],
+            "s": [_field(t, n) for t, n, _v in flt_fields],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": None,
+        "Навигация": {
+            "d": ["bothways" if record is None else "backward", True, limit, record],
+            "s": [
+                _field("Строка", "Direction"),
+                _field("Логическое", "HasMore"),
+                _field("Число целое", "Limit"),
+                _field("Запись" if record else "Строка", "Position"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+        "ДопПоля": None,
+    }
+
+
+def encode_cursor(cursor: Any) -> str | None:
+    """An opaque base64url token. Plain JSON would be turned into an object by MCP argument parsing."""
+
+    if not isinstance(cursor, dict) or not cursor:
+        return None
+    raw = json.dumps(cursor, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_cursor(value: str | None) -> dict[str, Any] | None:
+    if value is None or not str(value).strip():
+        return None
+    text = str(value).strip()
+    try:
+        if not text.startswith("{"):
+            text = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8")
+        cursor = json.loads(text)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("before must be the older_cursor string returned by read_dialog_messages.") from exc
+    if not isinstance(cursor, dict) or not cursor:
+        raise ValueError("before must be the older_cursor string returned by read_dialog_messages.")
+    return cursor
+
+
+def message_files(value: Any) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    for item in as_list(value):
+        if not isinstance(item, Mapping) or item.get("Deleted") is True:
+            continue
+        name = text_or_none(item.get("fileName"))
+        size = item.get("size")
+        files.append(
+            {
+                "name": name,
+                "size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+            }
+        )
+    return files
+
+
+def message_view(row: Mapping[str, Any], *, text_chars: int) -> dict[str, Any] | None:
+    """One row of «Message.List» as a compact message."""
+
+    ident = text_or_none(row.get("id"))
+    if ident is None:
+        return None
+    recipients = [name.strip() for name in as_list(row.get("recipientNames")) if isinstance(name, str) and name.strip()]
+    read = row.get("readIsMy")
+    return {
+        "id": ident,
+        "at": iso_moment(row.get("datetime")),
+        "author": text_or_none(row.get("personName")),
+        "outgoing": row.get("isOutgoing") is True,
+        "text": clip(rich_text_plain(row.get("text")), text_chars),
+        "files": message_files(row.get("files")),
+        "recipients": recipients[:10],
+        "reply_to": text_or_none(row.get("replyMessageId")),
+        "read_by_me": read if isinstance(read, bool) else None,
+    }
+
+
+def first_field(value: Any, name: str) -> Any:
+    """Field `name` of a decoded record, or of the first row of a decoded recordset."""
+
+    if isinstance(value, list):
+        value = value[0] if value else None
+    return value.get(name) if isinstance(value, Mapping) else None
+
+
+def decoded_record(result: Any) -> dict[str, Any]:
+    if not isinstance(result, dict) or not isinstance(result.get("d"), list) or not isinstance(result.get("s"), list):
+        raise SabyApiError("Saby answered without a record.")
+    decoded = deep_decode({**result, "_type": "record"}, collect_formats(result))
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def mr_links_of(params: Any) -> list[str]:
+    """MergeRequestN => url pairs of «ДокументРасширение.Параметры» (hstore text), in N order."""
+
+    if not isinstance(params, str):
+        return []
+    found = re.findall(r'"MergeRequest(\d+)"=>"([^"]+)"', params)
+    return [url for _n, url in sorted(found, key=lambda pair: int(pair[0]))]
+
+
+def mr_version_of(rows: list[Mapping[str, Any]]) -> str | None:
+    """Version (redactionId) of the «merge request.xml» attachment of an MR document."""
+
+    for row in rows:
+        if row.get("Deleted") is True:
+            continue
+        if text_or_none(row.get("typeDoc")) == MR_DOC_TYPE:
+            version = row.get("redactionId")
+            if isinstance(version, (str, int)) and not isinstance(version, bool) and str(version).strip():
+                return str(version).strip()
+    return None
+
+
+def attach_list_params(document_id: int) -> dict[str, Any]:
+    return {
+        "Фильтр": {
+            "d": [str(document_id), None],
+            "s": [_field("Строка", "catalogId"), _field("Строка", "folder")],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": None,
+        "Навигация": page_navigation(0, 15),
+        "ДопПоля": [],
+    }
+
+
+def linked_mr_params(base_document: Mapping[str, Any]) -> dict[str, Any]:
+    """«Документ.CreateLinkedDocument» parameters as the task card sends them for «Merge request»."""
+
+    fields: list[tuple[str, str, Any]] = [
+        ("UUID", "ИдРегламентаСледствие", MR_REGULATION_ID),
+        ("Строка", "НазваниеРегламента", MR_REGULATION_NAME),
+        ("Число целое", "Порядок", 4),
+        ("Строка", "ТипДокументаСледствие", "СлужЗап"),
+        ("Строка", "ПодТипДокументаСледствие", None),
+        ("Число целое", "@ТипДокумента", 15),
+        ("Число целое", "ВидСвязи", 1),
+        ("Строка", "НазваниеВидаСвязи", MR_REGULATION_NAME),
+        ("UUID", "ВизуальноеПредставление", MR_VISUAL_ID),
+        ("Число целое", "РежимОткрытия", 4),
+        ("Логическое", "Недействующий", False),
+    ]
+    return {
+        "Params": {
+            "_type": "record",
+            "d": [value for _t, _n, value in fields],
+            "s": [_field(t, n) for t, n, _v in fields],
+            "f": 0,
+        },
+        "BaseDocument": dict(base_document),
+    }
+
+
+def check_branch_name(branch: str) -> str:
+    name = branch.strip() if isinstance(branch, str) else ""
+    if not name or len(name) > 255 or any(ch.isspace() for ch in name) or ".." in name:
+        raise ValueError("branch must be a git branch name such as 27.1000/feature/kka/my-fix.")
+    return name
+
+
+def check_project_name(project: str) -> str:
+    name = project.strip() if isinstance(project, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+", name):
+        raise ValueError("project must be a GitLab path such as saby/wasaby-controls.")
+    return name
+
+
 def saby_day_key(day: date) -> int:
     return day.year * 10000 + day.month * 100 + day.day
 
@@ -1608,6 +1879,27 @@ def event_view(fields: Mapping[str, Any], day: str, all_day: bool, *, base_url: 
         },
         "url": f"{base_url}/opendoc.html?guid={guid}&client=3" if guid else None,
     }
+
+
+def milestone_rows(result: Any, *, name_column: str, required: bool = True) -> list[dict[str, Any]]:
+    """[{id, name}] of a milestones-of-document recordset («@Документ» and a name column), in answer order."""
+
+    try:
+        rows, _more = decoded_rows(result)
+    except SabyApiError:
+        if required:
+            raise
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        doc_id = row.get("@Документ") if isinstance(row, Mapping) else None
+        if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id <= 0:
+            if required:
+                raise SabyApiError("Saby milestone row has no «@Документ» id.")
+            continue
+        if doc_id not in {item["id"] for item in out}:
+            out.append({"id": doc_id, "name": text_or_none(row.get(name_column))})
+    return out
 
 
 def _positive_id(value: Any, label: str) -> int:
@@ -2256,6 +2548,354 @@ class SabyClient:
             "pages_read": pages,
             "api": {"method": DIALOG_LIST_METHOD, "service": "/msg/service/", "page_size": DIALOG_PAGE_SIZE},
             "caveat": DIALOGS_CAVEAT,
+        }
+
+    def read_dialog_messages(
+        self,
+        dialog_id: str,
+        limit: int = 20,
+        before: str | None = None,
+        text_chars: int = DEFAULT_MESSAGE_CHARS,
+    ) -> dict[str, Any]:
+        """Messages of one dialog (theme id from list_unread_dialogs), oldest first in the answer.
+
+        Read-only: only «Message.List». «PublicMsgApi.СПометитьДиалогПрочитанным» is never sent.
+        """
+
+        theme = dialog_id.strip() if isinstance(dialog_id, str) else ""
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", theme):
+            raise ValueError("dialog_id must be the dialog id (a UUID) from list_unread_dialogs.")
+        limit = check_range(limit, 1, MAX_MESSAGES, "limit")
+        text_chars = check_range(text_chars, 50, MAX_MESSAGE_CHARS, "text_chars")
+        position = decode_cursor(before)
+        messages: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        oldest_cursor: Any = position
+        has_older = False
+        pages = 0
+        for pages in range(1, MAX_MESSAGE_PAGES + 1):
+            page = min(MESSAGE_PAGE_SIZE, limit - len(messages))
+            result = self.call(MESSAGE_LIST_METHOD, message_list_params(theme, page, oldest_cursor))
+            rows, more = decoded_rows(result)
+            # Saby returns the page in time order (oldest row first), whatever «order» says.
+            rows = sorted(rows, key=lambda row: str(row.get("datetime") or ""), reverse=True)
+            added = 0
+            for row in rows:
+                if len(messages) >= limit:
+                    break
+                view = message_view(row, text_chars=text_chars)
+                if view is None or view["id"] in seen:
+                    continue
+                seen.add(view["id"])
+                messages.append(view)
+                added += 1
+                cursor = row.get("cursor")
+                if isinstance(cursor, dict) and cursor:
+                    oldest_cursor = cursor
+            # First page (bothways): n is {before, after}; older pages (backward): n is a bool.
+            if isinstance(more, dict):
+                has_older = more.get("before") is True
+            else:
+                has_older = has_more_rows(more)
+            if added < len(rows):
+                has_older = True
+            if len(messages) >= limit or not has_older or added == 0 or oldest_cursor is None:
+                break
+        messages.sort(key=lambda item: item["at"] or "")
+        return {
+            "dialog_id": theme,
+            "messages": messages,
+            "count": len(messages),
+            "order": "oldest_first",
+            "has_older": has_older,
+            "older_cursor": encode_cursor(oldest_cursor) if has_older else None,
+            "pages_read": pages,
+            "api": {"method": MESSAGE_LIST_METHOD, "service": "/msg/service/", "page_size": MESSAGE_PAGE_SIZE},
+            "caveat": MESSAGES_CAVEAT,
+        }
+
+    def _mr_version(self, mr_document_id: int, *, tries: int = 1) -> str:
+        for attempt in range(tries):
+            rows, _more = decoded_rows(self.call(ATTACH_LIST_METHOD, attach_list_params(mr_document_id)))
+            version = mr_version_of(rows)
+            if version:
+                return version
+            if attempt + 1 < tries:
+                time.sleep(1.0)
+        raise SabyApiError(
+            f"Document {mr_document_id} has no «merge request.xml» attachment, so it is not a «Merge request» document."
+        )
+
+    def _mr_state(self, version: str, project: str) -> dict[str, Any]:
+        """Read-only facts of an MR document version: existing MR links, stage, title, description, milestone."""
+
+        card = decoded_record(self.call(MR_READ_METHOD, {"ВерсияДокумента": version}))
+        doc = card.get("РП.Документ")
+        stage = None
+        if isinstance(doc, Mapping):
+            stage = first_field(first_field(first_field(doc.get("Состояние"), "Обработка"), "АктивныйЭтап"), "Название")
+        task_milestone = first_field(card.get("РП.ВехаДокумента"), "ДокументРасширение.Название")
+        description = decoded_record(self.call(MR_DESCRIPTION_METHOD, {"ВерсияДокумента": version}))
+        milestone = self.call(MR_MILESTONE_METHOD, {"ИмяХранилища": project, "ВерсияДокумента": version})
+        doc_id = card.get("@Документ")
+        guid = text_or_none(card.get("ИдентификаторДокумента"))
+        return {
+            "mr_document_id": doc_id if isinstance(doc_id, int) and not isinstance(doc_id, bool) else None,
+            "mr_document_url": f"{self.config.base_url}/opendoc.html?guid={guid}&client=3" if guid else None,
+            "version": version,
+            "draft": doc.get("Черновик") if isinstance(doc, Mapping) and isinstance(doc.get("Черновик"), bool) else None,
+            "stage": text_or_none(stage),
+            "existing_merge_requests": mr_links_of(card.get("ДокументРасширение.Параметры")),
+            "title": text_or_none(description.get("Заголовок")),
+            "description": text_or_none(description.get("Описание")),
+            "milestone": text_or_none(milestone) if isinstance(milestone, str) else None,
+            "document_milestone": text_or_none(task_milestone),
+        }
+
+    def _check_branch(self, project: str, branch: str, milestone: str) -> dict[str, Any]:
+        try:
+            result = self.call(
+                MR_CHECK_BRANCHES_METHOD, {"ИмяПроекта": project, "ИмяВетки": branch, "ИмяВехи": milestone}
+            )
+        except SabyApiError as exc:
+            text = str(exc)
+            short = re.match(r"Saby error [-\d]+: (.*?)(?:\. \{|\s\(\{|$)", text, re.S)
+            return {"ok": False, "error": (short.group(1) if short else text)[:300]}
+        return {"ok": True, "result": result}
+
+    def preview_merge_request(
+        self,
+        mr_document_id: int | None = None,
+        branch: str | None = None,
+        project: str = DEFAULT_MR_PROJECT,
+        milestone: str | None = None,
+    ) -> dict[str, Any]:
+        """Everything create_merge_request would send, from an existing «Merge request» document. No writes."""
+
+        project = check_project_name(project)
+        branch_name = check_branch_name(branch) if branch is not None and str(branch).strip() else None
+        state: dict[str, Any] = {}
+        if mr_document_id is not None:
+            doc_id = _positive_id(mr_document_id, "mr_document_id")
+            state = self._mr_state(self._mr_version(doc_id), project)
+        use_milestone = (milestone or "").strip() or state.get("milestone")
+        branch_check = None
+        if branch_name and use_milestone:
+            branch_check = self._check_branch(project, branch_name, use_milestone)
+        ready = bool(state.get("title") and state.get("description") and use_milestone and branch_check and branch_check["ok"])
+        notes: list[str] = []
+        if mr_document_id is None:
+            notes.append(
+                "No mr_document_id: title, description and milestone come from a «Merge request» document, and "
+                "create_merge_request creates it from the task first. Nothing was created here."
+            )
+        if state.get("existing_merge_requests"):
+            notes.append("This MR document already has merge requests; create_merge_request will refuse it.")
+        if branch_name and not use_milestone:
+            notes.append("The branch was not checked: no milestone is known yet.")
+        return {
+            "project": project,
+            "branch": branch_name,
+            **state,
+            "milestone": use_milestone,
+            "branch_check": branch_check,
+            "ready_to_create": ready and not state.get("existing_merge_requests"),
+            "would_call": {
+                "method": MR_CREATE_METHOD,
+                "params": {
+                    "ИмяПроекта": project,
+                    "ИмяВетки": branch_name,
+                    "Заголовок": state.get("title"),
+                    "Описание": state.get("description"),
+                    "ИмяВехи": use_milestone,
+                },
+            },
+            "writes_done": [],
+            "notes": notes,
+            "caveat": MR_CAVEAT,
+        }
+
+    def call_write(self, method: str, params: dict[str, Any], *, allowed: frozenset[str] = MR_WRITE_METHODS) -> Any:
+        """A method from WRITE_METHODS. Only create_merge_request (MR methods) and add_task_to_milestone
+        (milestone method, allowed=MILESTONE_WRITE_METHODS) call this."""
+
+        if method not in WRITE_METHODS or method not in allowed:
+            raise SabyApiError(f"Refused method {method}: not a write method of this tool.")
+        with self._lock:
+            self._write_scope = True
+            self._write_method = method
+            try:
+                return self._call_locked(method, params, retried=False)
+            finally:
+                self._write_scope = False
+                self._write_method = None
+
+    def milestones_of_document(self, document_id: int) -> list[dict[str, Any]]:
+        """Milestones a document is in, from the read-only «Веха.НайтиВехиДокумента». Keeps the answer order."""
+
+        result = self.call(MILESTONE_DOC_READ_METHOD, {"ДокументСледствие": document_id})
+        return milestone_rows(result, name_column="ДокументРасширение.Название")
+
+    def add_task_to_milestone(
+        self,
+        task_id: int,
+        milestone_id: int,
+        milestone_name: str | None = None,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Put a task document into a milestone, keeping its other milestones. Writes only with confirm=true."""
+
+        task = _positive_id(task_id, "task_id")
+        target = _positive_id(milestone_id, "milestone_id")
+        wanted_name = milestone_name.strip() if isinstance(milestone_name, str) and milestone_name.strip() else None
+        if confirm is not True and confirm is not False:
+            raise ValueError("confirm must be true or false.")
+        before = self.milestones_of_document(task)
+        current_ids = [row["id"] for row in before]
+        base = {
+            "task_id": task,
+            "milestone_id": target,
+            "milestone_name": wanted_name,
+            "current_milestones": before,
+        }
+        if target in current_ids:
+            return {
+                **base,
+                "already_included": True,
+                "written": False,
+                "note": "The task is already in this milestone. Nothing was written.",
+            }
+        if wanted_name:
+            clash = [row for row in before if row["name"] == wanted_name]
+            if clash:
+                raise SabyApiError(
+                    f"The task is already in a milestone named «{wanted_name}» with id {clash[0]['id']}, "
+                    f"not {target}. Check the ids. Nothing was written."
+                )
+        new_ids = current_ids + [target]
+        write_params = {"ДокументСледствие": str(task), "Вехи": new_ids, "Добавить": False}
+        plan = {"method": MILESTONE_DOC_WRITE_METHOD, "params": write_params}
+        if confirm is not True:
+            return {
+                **base,
+                "already_included": False,
+                "written": False,
+                "would_write": plan,
+                "note": "Nothing was written. Call again with confirm=true after the user agreed. "
+                "The write replaces the milestone set with this full list, so the existing ones stay.",
+            }
+        written = self.call_write(MILESTONE_DOC_WRITE_METHOD, write_params, allowed=MILESTONE_WRITE_METHODS)
+        reported = milestone_rows(written, name_column="Название", required=False)
+        after = self.milestones_of_document(task)
+        after_ids = [row["id"] for row in after]
+        present = target in after_ids
+        target_row = next((row for row in after if row["id"] == target), None)
+        name_ok = None
+        if present and wanted_name:
+            name_ok = target_row is not None and target_row["name"] == wanted_name
+        lost = [row_id for row_id in current_ids if row_id not in after_ids]
+        return {
+            **base,
+            "already_included": False,
+            "written": True,
+            "write": plan,
+            "write_answer_milestones": reported,
+            "resulting_milestones": after,
+            "milestone_present": present,
+            "name_matches": name_ok,
+            "lost_milestone_ids": lost,
+            "note": None
+            if present and not lost and name_ok is not False
+            else "Check the result in Saby: the new milestone is missing, its name differs, or an old one is gone.",
+        }
+
+    def create_merge_request(
+        self,
+        branch: str,
+        task_id: int | None = None,
+        mr_document_id: int | None = None,
+        project: str = DEFAULT_MR_PROJECT,
+        expected_milestone: str | None = None,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Create GitLab merge requests for a task the way the task card does. Writes to Saby and GitLab."""
+
+        if confirm is not True:
+            raise ValueError(
+                "create_merge_request writes to Saby and GitLab. Run preview_merge_request, show the result to the "
+                "user, and call again with confirm=true only after the user agrees."
+            )
+        project = check_project_name(project)
+        branch_name = check_branch_name(branch)
+        if (task_id is None) == (mr_document_id is None):
+            raise ValueError("Pass exactly one of task_id (create a new «Merge request» document) or mr_document_id.")
+        writes: list[dict[str, Any]] = []
+        if mr_document_id is not None:
+            doc_id = _positive_id(mr_document_id, "mr_document_id")
+        else:
+            task = _positive_id(task_id, "task_id")
+            card = self.call_write(
+                TASK_CARD_METHOD, {"ИдО": str(task), "ИмяМетода": "СлужЗап.Список", "ДопПоля": {"ИмяОбъекта": "СлужЗап"}}
+            )
+            if not isinstance(card, dict) or not isinstance(card.get("d"), list) or not isinstance(card.get("s"), list):
+                raise SabyApiError(f"Task {task} card did not come back as a record.")
+            created = self.call_write(LINKED_DOC_METHOD, linked_mr_params(card))
+            new_id = first_field(decoded_record(created), "@Документ")
+            if not isinstance(new_id, int) or isinstance(new_id, bool):
+                raise SabyApiError("Saby created the linked document but its id is not in the answer.")
+            doc_id = new_id
+            writes.append({"method": LINKED_DOC_METHOD, "mr_document_id": doc_id, "task_id": task})
+        try:
+            state = self._mr_state(self._mr_version(doc_id, tries=MR_VERSION_TRIES), project)
+        except SabyError as exc:
+            raise SabyApiError(f"{exc} Writes done so far: {json.dumps(writes, ensure_ascii=False)}") from exc
+        stop: str | None = None
+        if state["existing_merge_requests"]:
+            stop = "the MR document already has merge requests"
+        elif not (state["title"] and state["description"] and state["milestone"]):
+            stop = "Saby did not return a title, description and milestone"
+        elif expected_milestone and expected_milestone.strip() != state["milestone"]:
+            stop = f"milestone is «{state['milestone']}», not the expected «{expected_milestone.strip()}»"
+        branch_check = None
+        if stop is None:
+            branch_check = self._check_branch(project, branch_name, state["milestone"])
+            if not branch_check["ok"]:
+                stop = f"branch check failed: {branch_check['error']}"
+        if stop is not None:
+            return {
+                "created": False,
+                "reason": stop,
+                **state,
+                "branch": branch_name,
+                "branch_check": branch_check,
+                "writes_done": writes,
+                "hint": "Fix the cause and call again with mr_document_id to reuse the document." if writes else None,
+                "caveat": MR_CAVEAT,
+            }
+        urls = self.call_write(
+            MR_CREATE_METHOD,
+            {
+                "ИмяПроекта": project,
+                "ИмяВетки": branch_name,
+                "Заголовок": state["title"],
+                "Описание": state["description"],
+                "ИмяВехи": state["milestone"],
+            },
+        )
+        links = [str(url) for url in as_list(urls) if isinstance(url, str)]
+        writes.append({"method": MR_CREATE_METHOD, "merge_requests": links})
+        return {
+            "created": True,
+            "merge_requests": links,
+            **state,
+            "branch": branch_name,
+            "branch_check": branch_check,
+            "writes_done": writes,
+            "note": (
+                "The web page also saves the MR links into the «Merge request» document (ФЭД.Обновить); this "
+                "server does not, so open the document in Saby to see or launch it."
+            ),
+            "caveat": MR_CAVEAT,
         }
 
     def list_calendar_events(
@@ -2923,8 +3563,10 @@ class SabyClient:
             headers["X-SBISSessionID"] = session_id
         if method in AUTH_METHODS:
             url = self.config.auth_url
-        elif method == DIALOG_LIST_METHOD:
+        elif method in MESSAGE_SERVICE_METHODS:
             url = self.config.message_url
+        elif method in AUTOMERGE_METHODS:
+            url = self.config.automerge_url
         elif method == WORK_CALENDAR_METHOD:
             url = self.config.business_calendar_url
         elif method in INTERNAL_METHODS:
@@ -2939,6 +3581,8 @@ class SabyClient:
             raise SabyApiError(f"Could not reach Saby: {exc}") from exc
 
     def _ensure_allowed(self, method: str) -> None:
+        if method in WRITE_METHODS and getattr(self, "_write_scope", False) and getattr(self, "_write_method", None) == method:
+            return
         if method not in READ_ONLY_METHODS:
             allowed = ", ".join(sorted(READ_ONLY_METHODS))
             raise SabyApiError(f"Refused method {method}. This server only calls: {allowed}.")
@@ -3168,8 +3812,13 @@ mcp = MCPServer(
     "saby-tasks",
     instructions=(
         "Read-only view of the signed-in employee's tasks on online.saby.ru (Saby, formerly SBIS). "
-        "No tool creates, edits, closes, or reassigns a task, and none sends or marks a message as read. "
-        "Besides tasks, list_unread_dialogs shows unread dialogs and list_calendar_events shows calendar events. "
+        "No tool edits, closes, or reassigns a task, and none sends or marks a message as read. "
+        "Besides tasks, list_unread_dialogs shows unread dialogs, read_dialog_messages reads one dialog's messages "
+        "and list_calendar_events shows calendar events. "
+        "preview_merge_request reads what a merge request for a task would be and checks the branch without writing. "
+        "add_task_to_milestone puts a task into a milestone (writes only with confirm=true). "
+        "create_merge_request writes too: it creates a «Merge request» document and GitLab merge "
+        "requests. Call it only after the user saw the preview and explicitly agreed, with confirm=true. "
         "list_work_plans, get_work_plan, list_employee_projects, get_project and work_calendar read work plans, "
         "projects and working days; they never change a plan or a project. "
         "If a task tool says an SMS code is required, ask the user for the digits and call "
@@ -3325,6 +3974,139 @@ def list_unread_dialogs(
     """
 
     return get_client().list_unread_dialogs(limit=limit, unread_only=unread_only, snippet_chars=snippet_chars)
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="Read messages of a Saby dialog",
+)
+@_guard
+def read_dialog_messages(
+    dialog_id: str,
+    limit: int = 20,
+    before: str | None = None,
+    text_chars: int = DEFAULT_MESSAGE_CHARS,
+) -> dict[str, Any]:
+    """Messages of one Saby dialog or chat, oldest first.
+
+    dialog_id is the `id` of a dialog from list_unread_dialogs. `limit` is 1..200 (default 20, newest
+    messages). For older messages pass `before` = older_cursor from the previous answer (has_older is
+    true while older messages exist). Each message has id, at, author, outgoing, text (plain text, up to
+    `text_chars` characters, default 4000), files [{name, size}], recipients, reply_to and read_by_me.
+
+    Read-only: this calls only «Message.List». It never calls the web page's «mark dialog as read»
+    method and sends nothing. If Saby asks for an SMS code, ask the user for the digits and call
+    confirm_auth_code. Do not invent a code.
+    """
+
+    return get_client().read_dialog_messages(dialog_id=dialog_id, limit=limit, before=before, text_chars=text_chars)
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="Preview a Saby merge request",
+)
+@_guard
+def preview_merge_request(
+    mr_document_id: int | None = None,
+    branch: str | None = None,
+    project: str = DEFAULT_MR_PROJECT,
+    milestone: str | None = None,
+) -> dict[str, Any]:
+    """Dry run of create_merge_request. Writes nothing in Saby or GitLab.
+
+    With mr_document_id (an existing «Merge request» document linked to a task) it reads the title,
+    description (link to the task), milestone for `project` (default saby/wasaby-controls), the stage and
+    any merge requests the document already has, and with `branch` it runs MergeRequest.CheckBranches.
+    Without mr_document_id it only checks `branch` against an explicit `milestone`: Saby computes title
+    and milestone from the «Merge request» document, which create_merge_request creates from the task.
+    `would_call` shows the exact MergeRequest.CreateRequests parameters.
+    """
+
+    return get_client().preview_merge_request(
+        mr_document_id=mr_document_id, branch=branch, project=project, milestone=milestone
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    structured_output=False,
+    title="Create Saby merge requests for a task",
+)
+@_guard
+def create_merge_request(
+    branch: str,
+    task_id: int | None = None,
+    mr_document_id: int | None = None,
+    project: str = DEFAULT_MR_PROJECT,
+    expected_milestone: str | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Create GitLab merge requests for a Saby task, as the task card «Merge request» action does.
+
+    THIS WRITES. With task_id (the id from list_my_tasks) it creates a linked «Merge request» document
+    on the task (Документ.CreateLinkedDocument); with mr_document_id it reuses an existing one. Then it
+    reads title, description and milestone, checks `branch` in `project` (default saby/wasaby-controls),
+    and only if the check passes calls MergeRequest.CreateRequests, which opens merge requests in GitLab
+    and returns their URLs. It refuses a document that already has merge requests, and stops if
+    `expected_milestone` is given and differs. Requires confirm=true: first show preview_merge_request
+    to the user and get their explicit approval. If it stops after creating the document, the answer
+    gives mr_document_id to retry with.
+    """
+
+    return get_client().create_merge_request(
+        branch=branch,
+        task_id=task_id,
+        mr_document_id=mr_document_id,
+        project=project,
+        expected_milestone=expected_milestone,
+        confirm=confirm,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
+    structured_output=False,
+    title="Add a Saby task to a milestone",
+)
+@_guard
+def add_task_to_milestone(
+    task_id: int,
+    milestone_id: int,
+    milestone_name: str | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Put a Saby task into a milestone (веха), as the dev-tools MR flow does. Keeps its other milestones.
+
+    `task_id` is the numeric document id (the `id` from list_my_tasks, not the task number or guid);
+    `milestone_id` is the numeric id of the milestone document (`id` from list_milestones);
+    `milestone_name` is optional and only used to check the answer. It first reads the milestones the
+    task is already in («Веха.НайтиВехиДокумента»). If the milestone is there it writes nothing.
+    With confirm=false (default) it writes nothing and shows the full list of milestone ids it would
+    write. THIS WRITES with confirm=true: «Веха.ЗаписатьВехуДокумента» with the old ids plus the new one
+    (Добавить=false replaces the set, so the old ids are always kept), then it re-reads the milestones and
+    reports whether the new one is present. It never removes a milestone. Use confirm=true only after the
+    user explicitly agreed to this milestone for this task.
+    """
+
+    return get_client().add_task_to_milestone(
+        task_id=task_id,
+        milestone_id=milestone_id,
+        milestone_name=milestone_name,
+        confirm=confirm,
+    )
 
 
 @mcp.tool(

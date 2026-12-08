@@ -1083,8 +1083,21 @@ class GuardTests(unittest.TestCase):
                 "Проект.StageTaskList",
                 "Проект.СписокАктивныхЗадач",
                 "WorkCalendar.GetDaysByPeriod",
+                "Message.List",
+                "СлужЗап.AttachList",
+                "MergeRequest.ReadByExternalDocVersion",
+                "MergeRequest.GetDescriptionByVersion",
+                "MergeRequest.ChangeMileNameByVerId",
+                "MergeRequest.CheckBranches",
+                "Веха.НайтиВехиДокумента",
             },
         )
+        self.assertNotIn("Веха.ЗаписатьВехуДокумента", READ_ONLY_METHODS)
+        self.assertIn("Веха.ЗаписатьВехуДокумента", server.WRITE_METHODS)
+        for name in server.WRITE_METHODS:
+            self.assertNotIn(name, READ_ONLY_METHODS)
+        self.assertNotIn("PublicMsgApi.СПометитьДиалогПрочитанным", READ_ONLY_METHODS)
+        self.assertNotIn("PublicMsgApi.СПометитьДиалогПрочитанным", server.WRITE_METHODS)
         for name in READ_ONLY_METHODS:
             self.assertNotIn("Записать", name)
             self.assertNotIn("Удалить", name)
@@ -1109,6 +1122,10 @@ class GuardTests(unittest.TestCase):
                 "list_employee_projects",
                 "get_project",
                 "work_calendar",
+                "read_dialog_messages",
+                "preview_merge_request",
+                "create_merge_request",
+                "add_task_to_milestone",
             },
         )
         self.assertIn("status", tools["list_my_tasks"].parameters["properties"])
@@ -1127,6 +1144,14 @@ class GuardTests(unittest.TestCase):
         for name in ("list_my_tasks", "list_milestones", "list_unread_dialogs", "list_calendar_events", "get_task", "list_completed_today", "auth_status"):
             self.assertTrue(tools[name].annotations.read_only_hint)
             self.assertFalse(tools[name].annotations.destructive_hint)
+        for name in ("read_dialog_messages", "preview_merge_request"):
+            self.assertTrue(tools[name].annotations.read_only_hint)
+        self.assertFalse(tools["create_merge_request"].annotations.read_only_hint)
+        self.assertIn("confirm", tools["create_merge_request"].parameters["properties"])
+        self.assertFalse(tools["add_task_to_milestone"].annotations.read_only_hint)
+        for name in ("task_id", "milestone_id", "milestone_name", "confirm"):
+            self.assertIn(name, tools["add_task_to_milestone"].parameters["properties"])
+        self.assertIn("before", tools["read_dialog_messages"].parameters["properties"])
         for name in ("send_auth_code", "confirm_auth_code"):
             self.assertFalse(tools[name].annotations.read_only_hint)
             self.assertFalse(tools[name].annotations.destructive_hint)
@@ -1847,6 +1872,426 @@ class ProjectTests(unittest.TestCase):
         for method in server.PLAN_METHODS:
             self.assertIn(method, READ_ONLY_METHODS)
             self.assertNotRegex(method, r"(Записать|Создать|Удалить|Изменить|Save|Create|Delete|Update|Set)")
+
+
+THEME = "00000000-0000-4000-8000-00000000a003"
+MESSAGE_COLUMNS = ["id", "cursor", "datetime", "files", "text", "recipientNames", "personName", "readIsMy", "isOutgoing", "replyMessageId"]
+FILE_SCHEMA = [{"n": "attachId", "t": "Строка"}, {"n": "fileName", "t": "Строка"}, {"n": "size", "t": "Число целое"}, {"n": "Deleted", "t": "Логическое"}]
+
+
+def message_row(n: int, *, minute: int, text: Any = None, outgoing: bool = False, files: list[list[Any]] | None = None) -> list[Any]:
+    stamp = f"2026-12-08 12:{minute:02d}:00.000+03"
+    return [
+        f"msg-{n}",
+        {"field": "ДатаВремя", "timestamp": stamp, "value": stamp},
+        stamp,
+        {"f": 1, "d": files or [], "s": FILE_SCHEMA, "_type": "recordset"},
+        text,
+        ["Кузнецов Кирилл"],
+        "Петров Пётр",
+        True,
+        outgoing,
+        None,
+    ]
+
+
+def message_result(rows: list[list[Any]], more: Any) -> dict[str, Any]:
+    return {"f": 0, "s": [{"n": n, "t": "Строка"} for n in MESSAGE_COLUMNS], "d": rows, "n": more, "_type": "recordset"}
+
+
+def rpc_error(message: str) -> tuple[int, Any]:
+    return 200, {"jsonrpc": "2.0", "error": {"code": -32000, "message": message, "details": "", "type": "warning"}, "id": 1}
+
+
+class DialogMessagesTests(unittest.TestCase):
+    def test_request_shape_parsing_and_no_mark_read(self) -> None:
+        rich = json.dumps([["p", {"version": "2"}, "Привет, ", ["b", "мир"]]], ensure_ascii=False)
+        rows = [
+            message_row(1, minute=1, text=rich, files=[["a1", "лог.txt", 120, False], ["a2", "old.png", 5, True]]),
+            message_row(2, minute=5, text="ответ", outgoing=True),
+        ]
+        client, transport = client_with([envelope(message_result(rows, {"before": True, "after": False}))])
+        result = client.read_dialog_messages(THEME, limit=2)
+        self.assertEqual(len(transport.calls), 1)
+        call = transport.calls[0]
+        self.assertEqual(call["url"], "https://online.saby.ru/msg/service/")
+        self.assertEqual(call["body"]["method"], "Message.List")
+        self.assertEqual(call["body"]["protocol"], 7)
+        flt = call["body"]["params"]["Фильтр"]
+        values = {col["n"]: value for col, value in zip(flt["s"], flt["d"])}
+        self.assertEqual(values["fromTheme"], THEME)
+        self.assertEqual((values["order"], values["orderField"], values["scrollDirection"]), ("desc", "datetime", "up"))
+        self.assertIs(values["textAsTemplate"], True)
+        self.assertEqual(call["body"]["params"]["Навигация"]["d"], ["bothways", True, 2, None])
+        self.assertEqual([m["id"] for m in result["messages"]], ["msg-1", "msg-2"])
+        first, second = result["messages"]
+        self.assertEqual(first["text"], "Привет, мир")
+        self.assertEqual(first["files"], [{"name": "лог.txt", "size": 120}])
+        self.assertEqual(first["at"], "2026-12-08T12:01:00+03:00")
+        self.assertEqual(first["author"], "Петров Пётр")
+        self.assertIs(first["outgoing"], False)
+        self.assertIs(second["outgoing"], True)
+        self.assertIs(first["read_by_me"], True)
+        self.assertTrue(result["has_older"])
+        self.assertEqual(server.decode_cursor(result["older_cursor"])["value"], "2026-12-08 12:01:00.000+03")
+        for c in transport.calls:
+            self.assertNotIn("Пометить", c["body"]["method"])
+
+    def test_older_pages_use_backward_cursor_of_oldest_row(self) -> None:
+        page1 = [message_row(n, minute=n) for n in range(10, 30)]
+        page2 = [message_row(n, minute=n) for n in range(1, 6)]
+        client, transport = client_with(
+            [envelope(message_result(page1, {"before": True, "after": False})), envelope(message_result(page2, False))]
+        )
+        result = client.read_dialog_messages(THEME, limit=25)
+        self.assertEqual(result["count"], 25)
+        nav = transport.calls[1]["body"]["params"]["Навигация"]
+        self.assertEqual(nav["d"][0], "backward")
+        self.assertEqual(nav["d"][2], 5)
+        self.assertEqual(nav["d"][3]["d"][0]["value"], "2026-12-08 12:10:00.000+03")
+        self.assertEqual(result["messages"][0]["id"], "msg-1")
+        self.assertEqual(result["messages"][-1]["id"], "msg-29")
+        self.assertFalse(result["has_older"])
+        self.assertIsNone(result["older_cursor"])
+
+    def test_limit_inside_a_page_keeps_has_older(self) -> None:
+        rows = [message_row(n, minute=n) for n in range(1, 6)]
+        client, _transport = client_with([envelope(message_result(rows, {"before": False, "after": False}))])
+        result = client.read_dialog_messages(THEME, limit=2)
+        self.assertEqual([m["id"] for m in result["messages"]], ["msg-4", "msg-5"])
+        self.assertTrue(result["has_older"])
+        self.assertEqual(server.decode_cursor(result["older_cursor"])["value"], "2026-12-08 12:04:00.000+03")
+
+    def test_before_cursor_is_sent_on_first_call(self) -> None:
+        cursor = server.encode_cursor({"field": "ДатаВремя", "value": "2026-12-08 12:00:00+03"})
+        self.assertFalse(cursor.startswith("{"))
+        client, transport = client_with([envelope(message_result([], False))])
+        result = client.read_dialog_messages(THEME, limit=5, before=cursor)
+        nav = transport.calls[0]["body"]["params"]["Навигация"]
+        self.assertEqual(nav["d"][0], "backward")
+        self.assertEqual(nav["d"][3]["d"][0]["value"], "2026-12-08 12:00:00+03")
+        self.assertEqual(result["messages"], [])
+
+    def test_bad_input_sends_nothing(self) -> None:
+        client, transport = client_with([])
+        with self.assertRaises(ValueError):
+            client.read_dialog_messages("not-a-theme")
+        with self.assertRaises(ValueError):
+            client.read_dialog_messages(THEME, limit=0)
+        with self.assertRaises(ValueError):
+            client.read_dialog_messages(THEME, before="{oops")
+        self.assertEqual(transport.calls, [])
+
+
+MR_VERSION = "700000001"
+MR_TITLE = "Ошибка на стенде №1200001 от 2026-12-08 Иванова А.В."
+MR_DESC = "https://online.saby.ru/doc/00000000-0000-4000-8000-00000000a001?client=3"
+MR_MILESTONE = "27.1000 online/inside (27.1000 Platforma)"
+BRANCH = "26.6200/feature/kka/demo-view"
+
+
+def attach_result(version: str = MR_VERSION) -> dict[str, Any]:
+    return {
+        "f": 0,
+        "s": [{"n": "attachId", "t": "Строка"}, {"n": "redactionId", "t": "Строка"}, {"n": "fileName", "t": "Строка"}, {"n": "typeDoc", "t": "Строка"}, {"n": "Deleted", "t": "Логическое"}],
+        "d": [["700000002", version, "merge request.xml", "MergeRequest", False]],
+        "n": False,
+        "_type": "recordset",
+    }
+
+
+def mr_read_result(params: str = "") -> dict[str, Any]:
+    state = {"f": 3, "d": [{"f": 4, "d": ["На выполнение"], "s": [{"n": "Название", "t": "Строка"}], "_type": "record"}], "s": [{"n": "АктивныйЭтап", "t": "Запись"}], "_type": "record"}
+    doc = {"f": 1, "d": [True, {"f": 2, "d": [state], "s": [{"n": "Обработка", "t": "Запись"}], "_type": "record"}], "s": [{"n": "Черновик", "t": "Логическое"}, {"n": "Состояние", "t": "Запись"}], "_type": "record"}
+    mile = {"f": 5, "d": [[700000007, "27.1100 online/inside (27.1000 Platforma)", "2027-02-06"]], "s": [{"n": "ИдВехи", "t": "Число целое"}, {"n": "ДокументРасширение.Название", "t": "Строка"}, {"n": "ДокументРасширение.Срок", "t": "Дата"}], "_type": "recordset"}
+    return {
+        "f": 0,
+        "d": [700000003, "00000000-0000-4000-8000-00000000a002", params, doc, mile],
+        "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "ИдентификаторДокумента", "t": "UUID"}, {"n": "ДокументРасширение.Параметры", "t": "Строка"}, {"n": "РП.Документ", "t": "Запись"}, {"n": "РП.ВехаДокумента", "t": "Выборка"}],
+        "_type": "record",
+    }
+
+
+def mr_description() -> dict[str, Any]:
+    return {"f": 0, "d": [MR_TITLE, MR_DESC], "s": [{"n": "Заголовок", "t": "Строка"}, {"n": "Описание", "t": "Строка"}], "_type": "record"}
+
+
+def mr_read_script(params: str = "") -> list[tuple[int, Any]]:
+    return [envelope(attach_result()), envelope(mr_read_result(params)), envelope(mr_description()), envelope(MR_MILESTONE)]
+
+
+class MergeRequestTests(unittest.TestCase):
+    def methods(self, transport: ScriptedTransport) -> list[str]:
+        return [c["body"]["method"] for c in transport.calls]
+
+    def test_preview_reads_and_checks_branch_without_writes(self) -> None:
+        client, transport = client_with(mr_read_script() + [envelope(3663)])
+        result = client.preview_merge_request(mr_document_id=700000003, branch=BRANCH)
+        self.assertEqual(
+            self.methods(transport),
+            ["СлужЗап.AttachList", "MergeRequest.ReadByExternalDocVersion", "MergeRequest.GetDescriptionByVersion", "MergeRequest.ChangeMileNameByVerId", "MergeRequest.CheckBranches"],
+        )
+        for method in self.methods(transport):
+            self.assertNotIn(method, server.WRITE_METHODS)
+        self.assertEqual(transport.calls[0]["body"]["params"]["Фильтр"]["d"], ["700000003", None])
+        self.assertEqual(transport.calls[1]["body"]["params"], {"ВерсияДокумента": MR_VERSION})
+        self.assertEqual(transport.calls[3]["body"]["params"], {"ИмяХранилища": "saby/wasaby-controls", "ВерсияДокумента": MR_VERSION})
+        self.assertEqual(transport.calls[4]["url"], "https://online.saby.ru/automerge-facade/service/")
+        self.assertEqual(transport.calls[4]["body"]["params"], {"ИмяПроекта": "saby/wasaby-controls", "ИмяВетки": BRANCH, "ИмяВехи": MR_MILESTONE})
+        self.assertEqual(transport.calls[1]["url"], "https://online.saby.ru/service/")
+        self.assertTrue(result["ready_to_create"])
+        self.assertEqual(result["title"], MR_TITLE)
+        self.assertEqual(result["stage"], "На выполнение")
+        self.assertIs(result["draft"], True)
+        self.assertEqual(result["document_milestone"], "27.1100 online/inside (27.1000 Platforma)")
+        self.assertEqual(result["would_call"]["params"]["Заголовок"], MR_TITLE)
+        self.assertEqual(result["would_call"]["params"]["ИмяВехи"], MR_MILESTONE)
+        self.assertEqual(result["writes_done"], [])
+
+    def test_preview_reports_missing_branch(self) -> None:
+        client, _transport = client_with(mr_read_script() + [rpc_error("Не найдена ветка 27.1000/feature/kka/tests-right")])
+        result = client.preview_merge_request(mr_document_id=700000003, branch="27.1000/feature/kka/tests-right")
+        self.assertFalse(result["branch_check"]["ok"])
+        self.assertIn("Не найдена ветка", result["branch_check"]["error"])
+        self.assertFalse(result["ready_to_create"])
+
+    def test_preview_shows_existing_merge_requests(self) -> None:
+        params = '"FirstTerm"=>"2026-12-15", "MergeRequest1"=>"https://git/mr/2", "MergeRequest0"=>"https://git/mr/1"'
+        client, _transport = client_with(mr_read_script(params))
+        result = client.preview_merge_request(mr_document_id=700000004)
+        self.assertEqual(result["existing_merge_requests"], ["https://git/mr/1", "https://git/mr/2"])
+        self.assertFalse(result["ready_to_create"])
+
+    def test_preview_without_document_sends_nothing_unless_milestone(self) -> None:
+        client, transport = client_with([envelope(3663)])
+        result = client.preview_merge_request(branch=BRANCH)
+        self.assertEqual(transport.calls, [])
+        self.assertIsNone(result["branch_check"])
+        result = client.preview_merge_request(branch=BRANCH, milestone=MR_MILESTONE)
+        self.assertEqual(self.methods(transport), ["MergeRequest.CheckBranches"])
+        self.assertTrue(result["branch_check"]["ok"])
+
+    def test_create_requires_confirm(self) -> None:
+        client, transport = client_with([])
+        with self.assertRaises(ValueError):
+            client.create_merge_request(branch=BRANCH, task_id=700000005)
+        with self.assertRaises(ValueError):
+            client.create_merge_request(branch=BRANCH, confirm=True)
+        with self.assertRaises(ValueError):
+            client.create_merge_request(branch="bad branch", task_id=1, confirm=True)
+        self.assertEqual(transport.calls, [])
+
+    def test_write_methods_are_refused_on_the_read_path(self) -> None:
+        client, transport = client_with([])
+        for method in server.WRITE_METHODS:
+            with self.assertRaises(SabyApiError):
+                client.call(method, {})
+        with self.assertRaises(SabyApiError):
+            client.call("PublicMsgApi.СПометитьДиалогПрочитанным", {"Тема": THEME})
+        self.assertEqual(transport.calls, [])
+        with self.assertRaises(SabyApiError):
+            client.call_write("MergeRequest.CheckBranches", {})
+
+    def test_create_from_task_follows_the_recorded_flow(self) -> None:
+        card = {"f": 0, "d": [700000005, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
+        created = {"f": 0, "d": [700000003, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
+        urls = ["https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/1", "https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/2"]
+        client, transport = client_with([envelope(card), envelope(created)] + mr_read_script() + [envelope(3663), envelope(urls)])
+        result = client.create_merge_request(branch=BRANCH, task_id=700000005, confirm=True)
+        self.assertEqual(
+            self.methods(transport),
+            [
+                "СлужЗап.ПрочитатьДляУчастника",
+                "Документ.CreateLinkedDocument",
+                "СлужЗап.AttachList",
+                "MergeRequest.ReadByExternalDocVersion",
+                "MergeRequest.GetDescriptionByVersion",
+                "MergeRequest.ChangeMileNameByVerId",
+                "MergeRequest.CheckBranches",
+                "MergeRequest.CreateRequests",
+            ],
+        )
+        self.assertEqual(transport.calls[0]["body"]["params"], {"ИдО": "700000005", "ИмяМетода": "СлужЗап.Список", "ДопПоля": {"ИмяОбъекта": "СлужЗап"}})
+        linked = transport.calls[1]["body"]["params"]
+        values = {col["n"]: value for col, value in zip(linked["Params"]["s"], linked["Params"]["d"])}
+        self.assertEqual(values["ИдРегламентаСледствие"], "f3384eb8-bc07-11e4-8552-00505691577e")
+        self.assertEqual(values["НазваниеРегламента"], "Merge request")
+        self.assertEqual(linked["BaseDocument"], card)
+        self.assertEqual(transport.calls[2]["body"]["params"]["Фильтр"]["d"][0], "700000003")
+        self.assertEqual(
+            transport.calls[7]["body"]["params"],
+            {"ИмяПроекта": "saby/wasaby-controls", "ИмяВетки": BRANCH, "Заголовок": MR_TITLE, "Описание": MR_DESC, "ИмяВехи": MR_MILESTONE},
+        )
+        self.assertEqual(transport.calls[7]["url"], "https://online.saby.ru/automerge-facade/service/")
+        self.assertTrue(result["created"])
+        self.assertEqual(result["merge_requests"], urls)
+        self.assertEqual([w["method"] for w in result["writes_done"]], ["Документ.CreateLinkedDocument", "MergeRequest.CreateRequests"])
+        self.assertFalse(client._write_scope)
+
+    def test_create_stops_before_create_requests_when_branch_is_missing(self) -> None:
+        client, transport = client_with(mr_read_script() + [rpc_error("Не найдена ветка x/y")])
+        result = client.create_merge_request(branch="x/y", mr_document_id=700000003, confirm=True)
+        self.assertFalse(result["created"])
+        self.assertIn("Не найдена ветка", result["reason"])
+        self.assertNotIn("MergeRequest.CreateRequests", self.methods(transport))
+        self.assertEqual(result["writes_done"], [])
+
+    def test_create_refuses_document_with_merge_requests_and_wrong_milestone(self) -> None:
+        client, transport = client_with(mr_read_script('"MergeRequest0"=>"https://git/mr/1"'))
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000004, confirm=True)
+        self.assertFalse(result["created"])
+        self.assertNotIn("MergeRequest.CheckBranches", self.methods(transport))
+        client, transport = client_with(mr_read_script())
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000003, expected_milestone="27.2000 x", confirm=True)
+        self.assertFalse(result["created"])
+        self.assertIn("27.2000 x", result["reason"])
+
+
+TASK_DOC = 700000006
+MILESTONE_NEW = 700000007
+MILESTONE_NEW_NAME = "27.1100 online/inside (27.1000 Platforma)"
+
+
+def milestone_recordset(rows: list[tuple[int, str]], name_column: str = "ДокументРасширение.Название") -> dict[str, Any]:
+    return {
+        "_type": "recordset",
+        "s": [{"n": "@Документ", "t": "Число целое"}, {"n": name_column, "t": "Текст"}],
+        "d": [[doc_id, name] for doc_id, name in rows],
+    }
+
+
+OLD_MILESTONES = [(600000001, "27.1000 online/inside (27.1000 Platforma)"), (600000002, "Другая веха")]
+
+
+class MilestoneWriteTests(unittest.TestCase):
+    def methods(self, transport: ScriptedTransport) -> list[str]:
+        return [c["body"]["method"] for c in transport.calls]
+
+    def test_read_and_write_methods_are_split(self) -> None:
+        self.assertIn(server.MILESTONE_DOC_READ_METHOD, READ_ONLY_METHODS)
+        self.assertNotIn(server.MILESTONE_DOC_WRITE_METHOD, READ_ONLY_METHODS)
+        self.assertNotIn(server.MILESTONE_DOC_WRITE_METHOD, server.MR_WRITE_METHODS)
+        client, transport = client_with([])
+        with self.assertRaises(SabyApiError):
+            client.call(server.MILESTONE_DOC_WRITE_METHOD, {})
+        with self.assertRaises(SabyApiError):  # the merge request tool may not send it
+            client.call_write(server.MILESTONE_DOC_WRITE_METHOD, {})
+        for method in server.MR_WRITE_METHODS:  # the milestone tool may not send merge request methods
+            with self.assertRaises(SabyApiError):
+                client.call_write(method, {}, allowed=server.MILESTONE_WRITE_METHODS)
+        self.assertEqual(transport.calls, [])
+
+    def test_validates_ids_before_any_call(self) -> None:
+        client, transport = client_with([])
+        for task, mile in ((0, 1), (-5, 1), (True, 1), ("12", 1), (1, 0), (1, -1), (1, False), (1, 1.5)):
+            with self.assertRaises(ValueError):
+                client.add_task_to_milestone(task_id=task, milestone_id=mile, confirm=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.add_task_to_milestone(task_id=1, milestone_id=2, confirm="yes")  # type: ignore[arg-type]
+        self.assertEqual(transport.calls, [])
+
+    def test_without_confirm_reads_and_plans_the_full_list(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES))])
+        result = client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, milestone_name=MILESTONE_NEW_NAME)
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента"])
+        call = transport.calls[0]
+        self.assertEqual(call["body"]["params"], {"ДокументСледствие": TASK_DOC})
+        self.assertEqual(call["body"]["protocol"], server.INTERNAL_PROTOCOL)
+        self.assertEqual(call["url"], "https://online.saby.ru/service/")
+        self.assertFalse(result["written"])
+        self.assertFalse(result["already_included"])
+        self.assertEqual([m["id"] for m in result["current_milestones"]], [600000001, 600000002])
+        self.assertEqual(
+            result["would_write"],
+            {
+                "method": "Веха.ЗаписатьВехуДокумента",
+                "params": {"ДокументСледствие": str(TASK_DOC), "Вехи": [600000001, 600000002, MILESTONE_NEW], "Добавить": False},
+            },
+        )
+        self.assertFalse(getattr(client, "_write_scope", False))
+
+    def test_already_included_writes_nothing_even_with_confirm(self) -> None:
+        rows = OLD_MILESTONES + [(MILESTONE_NEW, MILESTONE_NEW_NAME)]
+        client, transport = client_with([envelope(milestone_recordset(rows))])
+        result = client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, confirm=True)
+        self.assertTrue(result["already_included"])
+        self.assertFalse(result["written"])
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента"])
+
+    def test_same_name_with_another_id_is_refused(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset([(1, MILESTONE_NEW_NAME)]))])
+        with self.assertRaises(SabyApiError):
+            client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, milestone_name=MILESTONE_NEW_NAME, confirm=True)
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента"])
+
+    def test_confirm_writes_old_plus_new_then_rereads(self) -> None:
+        after = OLD_MILESTONES + [(MILESTONE_NEW, MILESTONE_NEW_NAME)]
+        client, transport = client_with(
+            [
+                envelope(milestone_recordset(OLD_MILESTONES)),
+                envelope(milestone_recordset(after, name_column="Название")),
+                envelope(milestone_recordset(after)),
+            ]
+        )
+        result = client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, milestone_name=MILESTONE_NEW_NAME, confirm=True)
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента", "Веха.ЗаписатьВехуДокумента", "Веха.НайтиВехиДокумента"])
+        self.assertEqual(
+            transport.calls[1]["body"]["params"],
+            {"ДокументСледствие": str(TASK_DOC), "Вехи": [600000001, 600000002, MILESTONE_NEW], "Добавить": False},
+        )
+        self.assertEqual(transport.calls[1]["body"]["protocol"], server.INTERNAL_PROTOCOL)
+        self.assertTrue(result["written"])
+        self.assertTrue(result["milestone_present"])
+        self.assertTrue(result["name_matches"])
+        self.assertEqual(result["lost_milestone_ids"], [])
+        self.assertIsNone(result["note"])
+        self.assertEqual(len(result["resulting_milestones"]), 3)
+        self.assertEqual(len(result["write_answer_milestones"]), 3)
+        self.assertFalse(client._write_scope)
+        self.assertIsNone(client._write_method)
+        with self.assertRaises(SabyApiError):  # the write scope is closed again
+            client.call(server.MILESTONE_DOC_WRITE_METHOD, {})
+
+    def test_confirm_with_empty_current_set_and_missing_result_is_flagged(self) -> None:
+        client, _transport = client_with(
+            [envelope(milestone_recordset([])), envelope(milestone_recordset([], name_column="Название")), envelope(milestone_recordset([]))]
+        )
+        result = client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, confirm=True)
+        self.assertTrue(result["written"])
+        self.assertFalse(result["milestone_present"])
+        self.assertIn("Check the result", result["note"])
+
+    def test_flags_lost_milestone_and_wrong_name(self) -> None:
+        client, _transport = client_with(
+            [
+                envelope(milestone_recordset(OLD_MILESTONES)),
+                envelope(milestone_recordset([], name_column="Название")),
+                envelope(milestone_recordset([OLD_MILESTONES[0], (MILESTONE_NEW, "Не та")])),
+            ]
+        )
+        result = client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, milestone_name=MILESTONE_NEW_NAME, confirm=True)
+        self.assertEqual(result["lost_milestone_ids"], [600000002])
+        self.assertFalse(result["name_matches"])
+        self.assertIn("Check the result", result["note"])
+
+    def test_write_error_propagates_and_closes_scope(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES)), rpc_error("Нет прав")])
+        with self.assertRaises(SabyApiError):
+            client.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW, confirm=True)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertFalse(client._write_scope)
+
+    def test_tool_wrapper_uses_the_client(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES))])
+        server.set_client(client)
+        try:
+            result = server.add_task_to_milestone(task_id=TASK_DOC, milestone_id=MILESTONE_NEW)
+            self.assertFalse(result["written"])
+            self.assertEqual(len(transport.calls), 1)
+            with self.assertRaises(ToolError):
+                server.add_task_to_milestone(task_id=0, milestone_id=MILESTONE_NEW)
+        finally:
+            server.set_client(None)
 
 
 if __name__ == "__main__":
