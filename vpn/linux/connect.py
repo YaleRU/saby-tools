@@ -39,6 +39,12 @@ for _ in range(50):
 # сокет создаёт root: отдаём его текущему пользователю, а не всем (не chmod 666)
 subprocess.run(["sudo", "chown", f"{os.getuid()}", SOCK], check=True)
 subprocess.run(["sudo", "chmod", "600", SOCK], check=True)
+# pid и лог тоже пишет root с правами 0600: без этого status не видит поднятый VPN
+for name in ("openvpn.pid", "openvpn.log"):
+    path = os.path.join(state_dir, name)
+    if os.path.exists(path):
+        subprocess.run(["sudo", "chown", f"{os.getuid()}", path], check=True)
+        subprocess.run(["sudo", "chmod", "600", path], check=True)
 
 s = socket.socket(socket.AF_UNIX)
 s.connect(SOCK)

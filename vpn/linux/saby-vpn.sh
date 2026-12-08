@@ -41,7 +41,16 @@ VPN_KEEPALIVE=${VPN_KEEPALIVE:-1}
 
 state() { cat "$ST" 2>/dev/null || echo unknown; }
 pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
-ovpn_alive() { [ -f "$STATE/openvpn.pid" ] && ps -p "$(cat "$STATE/openvpn.pid")" >/dev/null 2>&1; }
+read_pid() {
+  local f=$1
+  [ -f "$f" ] || return 1
+  if [ -r "$f" ]; then cat "$f"; else sudo -n cat "$f" 2>/dev/null; fi
+}
+ovpn_alive() {
+  local pid
+  pid=$(read_pid "$STATE/openvpn.pid") || return 1
+  [ -n "$pid" ] && ps -p "$pid" >/dev/null 2>&1
+}
 tun_dev() { local d; d=$(grep -ao 'TUN/TAP device [A-Za-z0-9_.-]* opened' "$STATE/openvpn.log" 2>/dev/null | tail -1 | awk '{print $3}'); echo "${d:-tun0}"; }
 up_now() { ovpn_alive && case "$(state)" in connected*) true;; *) false;; esac; }
 
@@ -121,7 +130,7 @@ dns_down() {
 
 stop_all() {
   pid_alive "$STATE/connect.pid" && kill "$(cat "$STATE/connect.pid")" 2>/dev/null
-  ovpn_alive && sudo kill "$(cat "$STATE/openvpn.pid")"
+  ovpn_alive && sudo kill "$(read_pid "$STATE/openvpn.pid")"
   dns_down
   pid_alive "$STATE/stunnel.pid" && kill "$(cat "$STATE/stunnel.pid")"
   rm -f "$STATE/connect.pid" "$STATE/otp"; echo down > "$ST"

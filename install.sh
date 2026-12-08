@@ -29,11 +29,16 @@ for c in saby-tools jenkins-wait saby-vpn vpn-wait-down; do ln -sfn "$ROOT/bin/$
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Добавьте в PATH: export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
 ST="$ROOT/bin/saby-tools"
 
+step "Уже лежащие конфиги"
+CFG_DIR="${SABY_TOOLS_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/saby-tools}"
+python3 "$ROOT/tools/import_existing.py" "$CFG_DIR" "$HOME"
+
 step "Настройки разработчика (логины, пароли, токены — только у вас локально)"
 if [ $NONINT = 1 ]; then "$ST" show; else "$ST" init; fi
 
 if [ $VPNPKG = 1 ]; then
   step "Пакеты VPN"
+  sudo apt-get update
   sudo apt-get install -y openvpn stunnel4 dnsmasq-base
 fi
 
