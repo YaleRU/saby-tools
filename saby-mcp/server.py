@@ -167,10 +167,32 @@ MR_WRITE_METHODS = frozenset({TASK_CARD_METHOD, LINKED_DOC_METHOD, MR_CREATE_MET
 MILESTONE_DOC_READ_METHOD = "Веха.НайтиВехиДокумента"
 MILESTONE_DOC_WRITE_METHOD = "Веха.ЗаписатьВехуДокумента"
 MILESTONE_WRITE_METHODS = frozenset({MILESTONE_DOC_WRITE_METHOD})
-WRITE_METHODS = MR_WRITE_METHODS | MILESTONE_WRITE_METHODS
-AUTOMERGE_METHODS = frozenset({MR_CHECK_BRANCHES_METHOD, MR_CREATE_METHOD})
+# «ФЭД.Получить» reads the form model of the «merge request.xml» file version (the page calls it when it
+# opens an MR document). The MR links live in the GIT rows of its «Доброска» record.
+FED_READ_METHOD = "ФЭД.Получить"
+# «MergeRequest.RefreshMRTemplate» (DevelopmentManagement, external_stable_api) is what Saby itself calls to
+# put MR links into an MR document: the dev-tools path (MergeRequest.CreateRequest -> CreateRequestService)
+# and «досоздание» both use it. It REPLACES the GIT rows with the given links and then rewrites
+# ДокументРасширение.Параметры (MergeRequestN). Sent only from save_merge_request_links and from
+# create_merge_request, with allowed=MR_LINK_WRITE_METHODS.
+MR_LINKS_WRITE_METHOD = "MergeRequest.RefreshMRTemplate"
+MR_LINK_WRITE_METHODS = frozenset({MR_LINKS_WRITE_METHOD})
+# «MergeRequest.CreateRequest» on /automerge-facade/service/ is the dev-tools script call. Saby creates the
+# linked «Merge request» document, puts it into the milestone, opens the GitLab MRs, saves their links into
+# the document (RefreshMRTemplate) and, unless СоздатьЧерновик, starts the document. Returns the document link.
+# Sent only from create_merge_request_document with allowed=MR_DOC_WRITE_METHODS.
+MR_CREATE_DOC_METHOD = "MergeRequest.CreateRequest"
+MR_DOC_WRITE_METHODS = frozenset({MR_CREATE_DOC_METHOD})
+WRITE_METHODS = MR_WRITE_METHODS | MILESTONE_WRITE_METHODS | MR_LINK_WRITE_METHODS | MR_DOC_WRITE_METHODS
+AUTOMERGE_METHODS = frozenset({MR_CHECK_BRANCHES_METHOD, MR_CREATE_METHOD, MR_CREATE_DOC_METHOD})
 MESSAGE_SERVICE_METHODS = frozenset({DIALOG_LIST_METHOD, MESSAGE_LIST_METHOD})
-INTERNAL_METHODS = INTERNAL_METHODS | {MESSAGE_LIST_METHOD, MILESTONE_DOC_READ_METHOD} | MR_READ_METHODS | WRITE_METHODS
+INTERNAL_METHODS = (
+    INTERNAL_METHODS | {MESSAGE_LIST_METHOD, MILESTONE_DOC_READ_METHOD, FED_READ_METHOD} | MR_READ_METHODS | WRITE_METHODS
+)
+MR_DEFAULT_SERVICES = ("online",)
+MAX_MR_LINKS = 50
+MR_LINK_RE = re.compile(r"^https?://[A-Za-z0-9.-]+/[^\s?#]+/-/merge_requests/\d+$")
+DOC_GUID_RE = re.compile(r"(?:[?&]guid=|/doc/)([0-9a-fA-F-]{36})(?:$|[?&#])")
 MESSAGE_PAGE_SIZE = 20
 MAX_MESSAGES = 200
 MAX_MESSAGE_PAGES = 12
@@ -199,6 +221,7 @@ READ_ONLY_METHODS = frozenset(
         *PLAN_METHODS,
         MESSAGE_LIST_METHOD,
         MILESTONE_DOC_READ_METHOD,
+        FED_READ_METHOD,
         *MR_READ_METHODS,
     }
 )
@@ -268,7 +291,9 @@ MR_CAVEAT = (
     "Это внутренние методы веб-интерфейса, они могут измениться. Заголовок и веху Saby считает по документу «Merge "
     "request», поэтому без такого документа их видно только после его создания. existing_merge_requests берётся из "
     "ДокументРасширение.Параметры (MergeRequestN); сразу после создания MR Saby может их туда ещё не записать, "
-    "поэтому пустой список не гарантирует, что MR по документу нет — проверьте карточку документа."
+    "поэтому пустой список не гарантирует, что MR по документу нет — проверьте карточку документа. "
+    "Ссылки на MR сервер записывает в документ методом MergeRequest.RefreshMRTemplate (так делает сам Saby в "
+    "MergeRequest.CreateRequest, который вызывает dev-tools), а проверяет по строкам GIT формы (ФЭД.Получить)."
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -1726,6 +1751,129 @@ def attach_list_params(document_id: int) -> dict[str, Any]:
     }
 
 
+def fed_read_params(version: str) -> dict[str, Any]:
+    """«ФЭД.Получить» parameters exactly as the MR document page sends them (read of the form model)."""
+
+    return {
+        "ИдО": str(version),
+        "ИмяОбъекта": "Документ",
+        "Подстановка": None,
+        "Настройки": {
+            "d": [
+                True,
+                True,
+                True,
+                True,
+                {"d": [False], "s": [_field("Логическое", "НаПолучить")], "_type": "record", "f": 1},
+                {"d": [], "s": [], "_type": "record", "f": 2},
+                None,
+            ],
+            "s": [
+                _field("Логическое", "ЗаполнитьСтруктуру"),
+                _field("Логическое", "СкриптНаСервере"),
+                _field("Логическое", "Страницы"),
+                _field("Логическое", "ЗаполнитьИд"),
+                _field("Запись", "ПараметрыСкрипта"),
+                _field("Запись", "Подстановка"),
+                _field("Строка", "ИдПодТипа"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+    }
+
+
+def fed_git_links(result: Any) -> tuple[list[str], bool]:
+    """MR links from the GIT rows of the «Доброска» record of a ФЭД.Получить answer, and whether GIT was found."""
+
+    decoded = decoded_record(result)
+    model = decoded.get("Модель")
+    rows = model if isinstance(model, list) else [model] if isinstance(model, Mapping) else []
+    for row in rows:
+        merge = row.get("Доброска") if isinstance(row, Mapping) else None
+        if not isinstance(merge, Mapping) or "GIT" not in merge:
+            continue
+        git = merge.get("GIT")
+        git_rows = git if isinstance(git, list) else [git] if isinstance(git, Mapping) else []
+        links: list[str] = []
+        for git_row in git_rows:
+            link = text_or_none(git_row.get("MergeRequest")) if isinstance(git_row, Mapping) else None
+            if link and link not in links:
+                links.append(link)
+        return links, True
+    return [], False
+
+
+def check_mr_links(links: Any) -> list[str]:
+    """GitLab merge request URLs, stripped and without repeats. Anything else is refused before any call."""
+
+    if isinstance(links, str) or not isinstance(links, (list, tuple)) or not links:
+        raise ValueError("links must be a non-empty list of GitLab merge request URLs.")
+    out: list[str] = []
+    for link in links:
+        if not isinstance(link, str) or not MR_LINK_RE.match(link.strip()):
+            raise ValueError(f"Not a GitLab merge request URL: {link!r}.")
+        if link.strip() not in out:
+            out.append(link.strip())
+    if len(out) > MAX_MR_LINKS:
+        raise ValueError(f"At most {MAX_MR_LINKS} links at a time.")
+    return out
+
+
+def check_services(services: Any) -> list[str] | None:
+    if services is None:
+        return None
+    if isinstance(services, str) or not isinstance(services, (list, tuple)):
+        raise ValueError("what_to_update must be a list of service names, for example [\"online\"].")
+    out = [str(x).strip() for x in services if isinstance(x, str) and x.strip()]
+    if len(out) != len(services) or len(out) > 5:
+        raise ValueError("what_to_update takes 1 to 5 non-empty service names (the form has 5 «Что обновлять» fields).")
+    return out
+
+
+def refresh_template_params(
+    doc_id: int, links: list[str], services: list[str] | None = None, testplan: str | None = None
+) -> dict[str, Any]:
+    """«MergeRequest.RefreshMRTemplate» parameters. Empty services and testplan=None leave those fields alone."""
+
+    return {"Документ": doc_id, "Ссылки": list(links), "ЧтоОбновлять": list(services or []), "ЧтоТестировать": testplan}
+
+
+def doc_guid_of(url: str) -> str:
+    """Guid of a Saby document link (…/doc/<guid> or …?guid=<guid>), as MergeRequest.CreateRequest parses it."""
+
+    match = DOC_GUID_RE.search(url.strip()) if isinstance(url, str) else None
+    if not match:
+        raise ValueError("task_url must be a Saby document link like https://online.saby.ru/doc/<guid>.")
+    return match.group(1).lower()
+
+
+def create_request_filter(
+    task_url: str,
+    branch: str,
+    project: str,
+    milestone: str | None,
+    services: list[str],
+    testplan: str | None,
+    draft: bool,
+) -> dict[str, Any]:
+    """«Фильтр» record of MergeRequest.CreateRequest as dev-tools sends it, plus СоздатьЧерновик."""
+
+    return {
+        "d": [task_url, branch, project, milestone, list(services), testplan, draft],
+        "s": [
+            _field("Строка", "СсылкаНаЗадачу"),
+            _field("Строка", "ВеткаGit"),
+            _field("Строка", "Репозиторий"),
+            _field("Строка", "ИмяВехи"),
+            _field({"n": "Массив", "t": "Строка"}, "ЧтоОбновлять"),
+            _field("Строка", "ЧтоТестировать"),
+            _field("Логическое", "СоздатьЧерновик"),
+        ],
+        "_type": "record",
+    }
+
+
 def linked_mr_params(base_document: Mapping[str, Any]) -> dict[str, Any]:
     """«Документ.CreateLinkedDocument» parameters as the task card sends them for «Merge request»."""
 
@@ -2716,8 +2864,9 @@ class SabyClient:
         }
 
     def call_write(self, method: str, params: dict[str, Any], *, allowed: frozenset[str] = MR_WRITE_METHODS) -> Any:
-        """A method from WRITE_METHODS. Only create_merge_request (MR methods) and add_task_to_milestone
-        (milestone method, allowed=MILESTONE_WRITE_METHODS) call this."""
+        """A method from WRITE_METHODS. Only create_merge_request (MR methods, then MR_LINK_WRITE_METHODS),
+        add_task_to_milestone (MILESTONE_WRITE_METHODS), save_merge_request_links (MR_LINK_WRITE_METHODS) and
+        create_merge_request_document (MR_DOC_WRITE_METHODS) call this, each with its own allowed set."""
 
         if method not in WRITE_METHODS or method not in allowed:
             raise SabyApiError(f"Refused method {method}: not a write method of this tool.")
@@ -2884,6 +3033,15 @@ class SabyClient:
         )
         links = [str(url) for url in as_list(urls) if isinstance(url, str)]
         writes.append({"method": MR_CREATE_METHOD, "merge_requests": links})
+        saved: dict[str, Any] = {"links_saved": False, "links_check": None, "links_error": None}
+        if links:
+            try:
+                self.call_write(MR_LINKS_WRITE_METHOD, refresh_template_params(doc_id, links), allowed=MR_LINK_WRITE_METHODS)
+                writes.append({"method": MR_LINKS_WRITE_METHOD, "mr_document_id": doc_id, "links": links})
+                check = self._links_check(doc_id, links)
+                saved = {"links_saved": check["all_present"], "links_check": check, "links_error": None}
+            except SabyError as exc:
+                saved["links_error"] = str(exc)[:500]
         return {
             "created": True,
             "merge_requests": links,
@@ -2891,11 +3049,213 @@ class SabyClient:
             "branch": branch_name,
             "branch_check": branch_check,
             "writes_done": writes,
-            "note": (
-                "The web page also saves the MR links into the «Merge request» document (ФЭД.Обновить); this "
-                "server does not, so open the document in Saby to see or launch it."
+            **saved,
+            "note": None
+            if saved["links_saved"]
+            else (
+                "The merge requests exist, but their links are not confirmed in the «Merge request» document. "
+                "Run save_merge_request_links with this mr_document_id and the links (confirm=false shows the plan)."
             ),
             "caveat": MR_CAVEAT,
+        }
+
+    def _fed_links(self, version: str) -> dict[str, Any]:
+        links, found = fed_git_links(self.call(FED_READ_METHOD, fed_read_params(version)))
+        return {"links": links, "git_found": found}
+
+    def _links_check(self, doc_id: int, wanted: list[str], *, tries: int = 2) -> dict[str, Any]:
+        """Re-read the document: GIT rows of the form (ФЭД.Получить) and ДокументРасширение.Параметры."""
+
+        check: dict[str, Any] = {}
+        for attempt in range(tries):
+            version = self._mr_version(doc_id)
+            fed = self._fed_links(version)
+            params = self._mr_state(version, DEFAULT_MR_PROJECT)["existing_merge_requests"]
+            missing_form = [x for x in wanted if x not in fed["links"]]
+            missing_params = [x for x in wanted if x not in params]
+            check = {
+                "version": version,
+                "form_links": fed["links"],
+                "parameter_links": params,
+                "missing_in_form": missing_form,
+                "missing_in_parameters": missing_params,
+                "all_present": not missing_form,
+            }
+            if not missing_form and not missing_params:
+                break
+            if attempt + 1 < tries:
+                time.sleep(1.5)
+        return check
+
+    def save_merge_request_links(
+        self,
+        mr_document_id: int,
+        links: list[str],
+        confirm: bool = False,
+        what_to_update: list[str] | None = None,
+        what_to_test: str | None = None,
+    ) -> dict[str, Any]:
+        """Attach GitLab MR links to an existing «Merge request» document, keeping the links it already has."""
+
+        doc_id = _positive_id(mr_document_id, "mr_document_id")
+        wanted = check_mr_links(links)
+        services = check_services(what_to_update)
+        testplan = what_to_test.strip() if isinstance(what_to_test, str) and what_to_test.strip() else None
+        if confirm is not True and confirm is not False:
+            raise ValueError("confirm must be true or false.")
+        version = self._mr_version(doc_id)
+        state = self._mr_state(version, DEFAULT_MR_PROJECT)
+        fed = self._fed_links(version)
+        existing: list[str] = []
+        for link in fed["links"] + state["existing_merge_requests"]:
+            if link not in existing:
+                existing.append(link)
+        missing = [x for x in wanted if x not in existing]
+        final = existing + missing
+        base = {
+            "mr_document_id": doc_id,
+            "mr_document_url": state["mr_document_url"],
+            "version": version,
+            "title": state["title"],
+            "draft": state["draft"],
+            "stage": state["stage"],
+            "form_links": fed["links"],
+            "parameter_links": state["existing_merge_requests"],
+            "already_stored": [x for x in wanted if x in existing],
+            "to_add": missing,
+        }
+        if not fed["git_found"]:
+            raise SabyApiError(
+                f"The form of document {doc_id} (version {version}) has no GIT rows, so it is not a «Merge request» "
+                "form this server knows. Nothing was written."
+            )
+        if not missing:
+            return {**base, "written": False, "links_saved": True, "note": "All links are already in the document. Nothing was written."}
+        params = refresh_template_params(doc_id, final, services, testplan)
+        plan = {"method": MR_LINKS_WRITE_METHOD, "params": params}
+        kept_note = (
+            f"The document already has {len(existing)} link(s); they are sent again first, so none is dropped."
+            if existing
+            else "The document has no links yet."
+        )
+        if confirm is not True:
+            return {
+                **base,
+                "written": False,
+                "would_write": plan,
+                "note": "Nothing was written. RefreshMRTemplate replaces the GIT rows with exactly this list. "
+                + kept_note
+                + " Call again with confirm=true after the user agreed.",
+            }
+        self.call_write(MR_LINKS_WRITE_METHOD, params, allowed=MR_LINK_WRITE_METHODS)
+        check = self._links_check(doc_id, final)
+        lost = [x for x in existing if x not in check["form_links"]]
+        return {
+            **base,
+            "written": True,
+            "write": plan,
+            "links_saved": check["all_present"],
+            "links_check": check,
+            "lost_links": lost,
+            "note": None
+            if check["all_present"] and not lost
+            else "Check the document in Saby: some links are missing from the form after the write.",
+        }
+
+    def create_merge_request_document(
+        self,
+        task_url: str,
+        task_id: int,
+        branch: str,
+        project: str = DEFAULT_MR_PROJECT,
+        milestone: str | None = None,
+        what_to_update: list[str] | None = None,
+        what_to_test: str | None = None,
+        draft: bool = False,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """The dev-tools path: one MergeRequest.CreateRequest call creates the document, the MRs and the links."""
+
+        guid = doc_guid_of(task_url)
+        task = _positive_id(task_id, "task_id")
+        project = check_project_name(project)
+        branch_name = check_branch_name(branch)
+        services = check_services(what_to_update) or list(MR_DEFAULT_SERVICES)
+        testplan = what_to_test.strip() if isinstance(what_to_test, str) and what_to_test.strip() else None
+        wanted_milestone = milestone.strip() if isinstance(milestone, str) and milestone.strip() else None
+        if confirm is not True and confirm is not False:
+            raise ValueError("confirm must be true or false.")
+        if draft is not True and draft is not False:
+            raise ValueError("draft must be true or false.")
+        link = f"{self.config.base_url}/doc/{guid}"
+        task_milestones = self.milestones_of_document(task)
+        names = [row["name"] for row in task_milestones]
+        stop: str | None = None
+        if not task_milestones:
+            stop = "the task is in no milestone; Saby refuses («задача не включена в веху»). Use add_task_to_milestone first"
+        elif wanted_milestone and wanted_milestone not in names:
+            stop = f"the task is not in the milestone «{wanted_milestone}»; Saby refuses («неверно указана веха»)"
+        check_name = wanted_milestone or (names[0] if names else None)
+        branch_check = self._check_branch(project, branch_name, check_name) if check_name and stop is None else None
+        record = create_request_filter(link, branch_name, project, wanted_milestone, services, testplan, draft)
+        plan = {
+            "method": MR_CREATE_DOC_METHOD,
+            "url": self.config.automerge_url,
+            "params": {"Фильтр": record},
+            "fields": {
+                "СсылкаНаЗадачу": link,
+                "ВеткаGit": branch_name,
+                "Репозиторий": project,
+                "ИмяВехи": wanted_milestone,
+                "ЧтоОбновлять": services,
+                "ЧтоТестировать": testplan,
+                "СоздатьЧерновик": draft,
+            },
+        }
+        base = {
+            "task_id": task,
+            "task_url": link,
+            "project": project,
+            "branch": branch_name,
+            "task_milestones": task_milestones,
+            "milestone": wanted_milestone,
+            "milestone_note": None
+            if wanted_milestone
+            else "No milestone given: Saby takes the first task milestone that matches a version pattern.",
+            "branch_check": branch_check,
+            "branch_check_note": "Informational: Saby maps the milestone to the repository's own milestone "
+            "(MergeRequest.ChangeMileName) before it opens the MRs, so this check may differ from the real one.",
+            "will_start_document": not draft,
+            "saby_steps": [
+                "Документ.CreateLinkedDocument (new «Merge request» document on the task)",
+                "Веха.ЗаписатьВехуДокумента (document into the milestone)",
+                "CreateRequestsAutomatically (GitLab MRs, one per rc branch)",
+                "MergeRequest.RefreshMRTemplate (links into the document)",
+                "СлужЗап.Записать" + ("" if draft else " and Документооборот.ЗапуститьВОбработку (starts the document)"),
+            ],
+        }
+        if stop is not None:
+            return {**base, "created": False, "reason": stop, "would_call": plan, "writes_done": []}
+        if confirm is not True:
+            return {
+                **base,
+                "created": False,
+                "would_call": plan,
+                "writes_done": [],
+                "note": "Nothing was written. Call again with confirm=true after the user agreed.",
+            }
+        answer = self.call_write(MR_CREATE_DOC_METHOD, {"Фильтр": record}, allowed=MR_DOC_WRITE_METHODS)
+        doc_url = text_or_none(answer) if isinstance(answer, str) else None
+        return {
+            **base,
+            "created": True,
+            "document_url": doc_url,
+            "raw_answer": None if doc_url else json.dumps(answer, ensure_ascii=False)[:500],
+            "writes_done": [{"method": MR_CREATE_DOC_METHOD, "document_url": doc_url}],
+            "links_saved": None,
+            "note": "Saby saves the MR links itself in this call (RefreshMRTemplate). This server cannot read the new "
+            "document id from the link; to check the links, find the document id and run save_merge_request_links "
+            "with confirm=false.",
         }
 
     def list_calendar_events(
@@ -4055,7 +4415,8 @@ def create_merge_request(
     on the task (Документ.CreateLinkedDocument); with mr_document_id it reuses an existing one. Then it
     reads title, description and milestone, checks `branch` in `project` (default saby/wasaby-controls),
     and only if the check passes calls MergeRequest.CreateRequests, which opens merge requests in GitLab
-    and returns their URLs. It refuses a document that already has merge requests, and stops if
+    and returns their URLs. Then it saves the links into the document (MergeRequest.RefreshMRTemplate),
+    re-reads it and reports links_saved. It refuses a document that already has merge requests, and stops if
     `expected_milestone` is given and differs. Requires confirm=true: first show preview_merge_request
     to the user and get their explicit approval. If it stops after creating the document, the answer
     gives mr_document_id to retry with.
@@ -4105,6 +4466,90 @@ def add_task_to_milestone(
         task_id=task_id,
         milestone_id=milestone_id,
         milestone_name=milestone_name,
+        confirm=confirm,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
+    structured_output=False,
+    title="Save merge request links into a Saby «Merge request» document",
+)
+@_guard
+def save_merge_request_links(
+    mr_document_id: int,
+    links: list[str],
+    confirm: bool = False,
+    what_to_update: list[str] | None = None,
+    what_to_test: str | None = None,
+) -> dict[str, Any]:
+    """Attach GitLab merge request links to an existing «Merge request» document (e.g. MRs made earlier).
+
+    It reads the document: the GIT rows of its form (ФЭД.Получить) and ДокументРасширение.Параметры. Links
+    already stored are kept: the write sends the stored links first, then the missing ones. If nothing is
+    missing it writes nothing. With confirm=false (default) it only shows the plan. THIS WRITES with
+    confirm=true: «MergeRequest.RefreshMRTemplate» (the method Saby itself uses to put MR links into the
+    document; it replaces the GIT rows with the given list), then it re-reads and reports links_saved.
+    `what_to_update` (service names for «Что обновлять») and `what_to_test` («Что протестировать») are
+    left unchanged when omitted. Use confirm=true only after the user agreed.
+    """
+
+    return get_client().save_merge_request_links(
+        mr_document_id=mr_document_id,
+        links=links,
+        confirm=confirm,
+        what_to_update=what_to_update,
+        what_to_test=what_to_test,
+    )
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    structured_output=False,
+    title="Create a Saby «Merge request» document with its merge requests (dev-tools way)",
+)
+@_guard
+def create_merge_request_document(
+    task_url: str,
+    task_id: int,
+    branch: str,
+    project: str = DEFAULT_MR_PROJECT,
+    milestone: str | None = None,
+    what_to_update: list[str] | None = None,
+    what_to_test: str | None = None,
+    draft: bool = False,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Create merge requests for a task the way the dev-tools script does: one MergeRequest.CreateRequest.
+
+    Saby then creates the linked «Merge request» document, puts it into the milestone, opens the GitLab MRs
+    for `branch` in `project`, saves their links into the document and, unless draft=true, starts the
+    document (as the script does). `task_url` is the task link (https://online.saby.ru/doc/<guid>),
+    `task_id` its numeric document id (to check its milestones). `milestone` must be one of the task's
+    milestones; omitted, Saby picks one. `what_to_update` defaults to ["online"] (Saby's own default),
+    `what_to_test` to Saby's «По задаче». With confirm=false (default) it writes nothing and shows the
+    exact call. THIS WRITES to Saby and GitLab with confirm=true; use it only after the user agreed.
+    """
+
+    return get_client().create_merge_request_document(
+        task_url=task_url,
+        task_id=task_id,
+        branch=branch,
+        project=project,
+        milestone=milestone,
+        what_to_update=what_to_update,
+        what_to_test=what_to_test,
+        draft=draft,
         confirm=confirm,
     )
 

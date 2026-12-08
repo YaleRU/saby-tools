@@ -1090,6 +1090,7 @@ class GuardTests(unittest.TestCase):
                 "MergeRequest.ChangeMileNameByVerId",
                 "MergeRequest.CheckBranches",
                 "Веха.НайтиВехиДокумента",
+                "ФЭД.Получить",
             },
         )
         self.assertNotIn("Веха.ЗаписатьВехуДокумента", READ_ONLY_METHODS)
@@ -1126,6 +1127,8 @@ class GuardTests(unittest.TestCase):
                 "preview_merge_request",
                 "create_merge_request",
                 "add_task_to_milestone",
+                "save_merge_request_links",
+                "create_merge_request_document",
             },
         )
         self.assertIn("status", tools["list_my_tasks"].parameters["properties"])
@@ -2096,7 +2099,11 @@ class MergeRequestTests(unittest.TestCase):
         card = {"f": 0, "d": [700000005, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
         created = {"f": 0, "d": [700000003, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
         urls = ["https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/1", "https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/2"]
-        client, transport = client_with([envelope(card), envelope(created)] + mr_read_script() + [envelope(3663), envelope(urls)])
+        saved = '"MergeRequest0"=>"%s", "MergeRequest1"=>"%s"' % tuple(urls)
+        check = [envelope(attach_result()), envelope(fed_result(urls))] + mr_read_script(saved)[1:]
+        client, transport = client_with(
+            [envelope(card), envelope(created)] + mr_read_script() + [envelope(3663), envelope(urls), envelope(urls)] + check
+        )
         result = client.create_merge_request(branch=BRANCH, task_id=700000005, confirm=True)
         self.assertEqual(
             self.methods(transport),
@@ -2109,8 +2116,22 @@ class MergeRequestTests(unittest.TestCase):
                 "MergeRequest.ChangeMileNameByVerId",
                 "MergeRequest.CheckBranches",
                 "MergeRequest.CreateRequests",
+                "MergeRequest.RefreshMRTemplate",
+                "СлужЗап.AttachList",
+                "ФЭД.Получить",
+                "MergeRequest.ReadByExternalDocVersion",
+                "MergeRequest.GetDescriptionByVersion",
+                "MergeRequest.ChangeMileNameByVerId",
             ],
         )
+        self.assertEqual(
+            transport.calls[8]["body"]["params"],
+            {"Документ": 700000003, "Ссылки": urls, "ЧтоОбновлять": [], "ЧтоТестировать": None},
+        )
+        self.assertEqual(transport.calls[8]["url"], "https://online.saby.ru/service/")
+        self.assertTrue(result["links_saved"])
+        self.assertIsNone(result["note"])
+        self.assertEqual(result["links_check"]["parameter_links"], urls)
         self.assertEqual(transport.calls[0]["body"]["params"], {"ИдО": "700000005", "ИмяМетода": "СлужЗап.Список", "ДопПоля": {"ИмяОбъекта": "СлужЗап"}})
         linked = transport.calls[1]["body"]["params"]
         values = {col["n"]: value for col, value in zip(linked["Params"]["s"], linked["Params"]["d"])}
@@ -2125,7 +2146,10 @@ class MergeRequestTests(unittest.TestCase):
         self.assertEqual(transport.calls[7]["url"], "https://online.saby.ru/automerge-facade/service/")
         self.assertTrue(result["created"])
         self.assertEqual(result["merge_requests"], urls)
-        self.assertEqual([w["method"] for w in result["writes_done"]], ["Документ.CreateLinkedDocument", "MergeRequest.CreateRequests"])
+        self.assertEqual(
+            [w["method"] for w in result["writes_done"]],
+            ["Документ.CreateLinkedDocument", "MergeRequest.CreateRequests", "MergeRequest.RefreshMRTemplate"],
+        )
         self.assertFalse(client._write_scope)
 
     def test_create_stops_before_create_requests_when_branch_is_missing(self) -> None:
@@ -2292,6 +2316,244 @@ class MilestoneWriteTests(unittest.TestCase):
                 server.add_task_to_milestone(task_id=0, milestone_id=MILESTONE_NEW)
         finally:
             server.set_client(None)
+
+
+def _meta(extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    head = ["@Родитель", "@Страницы", "@Статус", "@Спецификация", "@Поиск", "@id"]
+    return [{"n": n, "t": "Число целое"} for n in head] + extra
+
+
+def fed_result(links: list[str] | None = None, *, with_git: bool = True) -> dict[str, Any]:
+    """A small ФЭД.Получить answer shaped like the recorded one: Модель -> Доброска -> GIT rows."""
+
+    links = links or []
+    rows = [[1, [], 4, 33, -1, "g-0", None]] if not links else [[1, [], 0, 4, -1, f"g-{i}", x] for i, x in enumerate(links)]
+    git = {"f": 3, "d": rows, "s": _meta([{"n": "MergeRequest", "t": "Строка"}]), "tp": "GIT", "_type": "recordset"}
+    cols = [{"n": "ВыборСервиса", "t": "Строка"}, {"n": "ЧтоПротестировать", "t": "Строка"}]
+    data: list[Any] = [1, [1], 0, 0, -1, "d-1", "online", None]
+    if with_git:
+        cols.append({"n": "GIT", "t": "Выборка"})
+        data.append(git)
+    dob = {"f": 2, "d": data, "s": _meta(cols), "tp": "Доброска", "_type": "record"}
+    model = {"f": 1, "d": [[None, [1], 0, None, -1, "m-1", dob]], "s": _meta([{"n": "Доброска", "t": "Запись"}]), "tp": "Модель", "_type": "recordset"}
+    return {"f": 0, "d": [model, ""], "s": [{"n": "Модель", "t": "Выборка"}, {"n": "Настройки", "t": "Строка"}], "_type": "record"}
+
+
+MR_DOC = 700000007
+LINK_OLD = "https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/500001"
+NEW_LINKS = [f"https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/50001{i}" for i in range(3)]
+
+
+def hstore(links: list[str]) -> str:
+    return ", ".join(f'"MergeRequest{i}"=>"{x}"' for i, x in enumerate(links))
+
+
+class MergeRequestLinksTests(unittest.TestCase):
+    def methods(self, transport: ScriptedTransport) -> list[str]:
+        return [c["body"]["method"] for c in transport.calls]
+
+    def preview_script(self, form: list[str], params: list[str] | None = None) -> list[tuple[int, Any]]:
+        return mr_read_script(hstore(params or [])) + [envelope(fed_result(form))]
+
+    def test_write_sets_are_separate(self) -> None:
+        self.assertIn("ФЭД.Получить", READ_ONLY_METHODS)
+        for name in ("MergeRequest.RefreshMRTemplate", "MergeRequest.CreateRequest"):
+            self.assertIn(name, server.WRITE_METHODS)
+            self.assertNotIn(name, READ_ONLY_METHODS)
+            self.assertNotIn(name, server.MR_WRITE_METHODS)
+            self.assertNotIn(name, server.MILESTONE_WRITE_METHODS)
+        self.assertFalse(server.MR_LINK_WRITE_METHODS & server.MR_DOC_WRITE_METHODS)
+        self.assertNotIn("ФЭД.Обновить", server.WRITE_METHODS | READ_ONLY_METHODS)
+        client, transport = client_with([])
+        with self.assertRaises(SabyApiError):
+            client.call_write(server.MR_LINKS_WRITE_METHOD, {})  # default set is the old MR set
+        with self.assertRaises(SabyApiError):
+            client.call_write(server.MR_LINKS_WRITE_METHOD, {}, allowed=server.MILESTONE_WRITE_METHODS)
+        with self.assertRaises(SabyApiError):
+            client.call_write(server.MR_CREATE_DOC_METHOD, {}, allowed=server.MR_LINK_WRITE_METHODS)
+        with self.assertRaises(SabyApiError):
+            client.call_write(server.MR_CREATE_METHOD, {}, allowed=server.MR_DOC_WRITE_METHODS)
+        for name in ("MergeRequest.RefreshMRTemplate", "MergeRequest.CreateRequest"):
+            with self.assertRaises(SabyApiError):
+                client.call(name, {})
+        self.assertEqual(transport.calls, [])
+
+    def test_fed_git_links(self) -> None:
+        self.assertEqual(server.fed_git_links(fed_result()), ([], True))
+        self.assertEqual(server.fed_git_links(fed_result(NEW_LINKS)), (NEW_LINKS, True))
+        self.assertEqual(server.fed_git_links(fed_result(with_git=False)), ([], False))
+
+    def test_preview_plans_without_writing_and_keeps_stored_links(self) -> None:
+        client, transport = client_with(self.preview_script([LINK_OLD], [LINK_OLD]))
+        result = client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS + [LINK_OLD])
+        self.assertEqual(
+            self.methods(transport),
+            ["СлужЗап.AttachList", "MergeRequest.ReadByExternalDocVersion", "MergeRequest.GetDescriptionByVersion", "MergeRequest.ChangeMileNameByVerId", "ФЭД.Получить"],
+        )
+        fed = transport.calls[4]
+        self.assertEqual(fed["url"], "https://online.saby.ru/service/")
+        self.assertEqual(fed["body"]["protocol"], server.INTERNAL_PROTOCOL)
+        self.assertEqual(fed["body"]["params"]["ИдО"], MR_VERSION)
+        self.assertEqual(fed["body"]["params"]["ИмяОбъекта"], "Документ")
+        self.assertFalse(result["written"])
+        self.assertEqual(result["already_stored"], [LINK_OLD])
+        self.assertEqual(result["to_add"], NEW_LINKS)
+        self.assertEqual(
+            result["would_write"],
+            {
+                "method": "MergeRequest.RefreshMRTemplate",
+                "params": {"Документ": MR_DOC, "Ссылки": [LINK_OLD] + NEW_LINKS, "ЧтоОбновлять": [], "ЧтоТестировать": None},
+            },
+        )
+        self.assertIn("none is dropped", result["note"])
+
+    def test_links_only_in_parameters_are_kept_too(self) -> None:
+        client, _transport = client_with(self.preview_script([], [LINK_OLD]))
+        result = client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS[:1])
+        self.assertEqual(result["would_write"]["params"]["Ссылки"], [LINK_OLD, NEW_LINKS[0]])
+
+    def test_nothing_missing_writes_nothing_even_with_confirm(self) -> None:
+        client, transport = client_with(self.preview_script(NEW_LINKS))
+        result = client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS, confirm=True)
+        self.assertFalse(result["written"])
+        self.assertTrue(result["links_saved"])
+        self.assertNotIn("MergeRequest.RefreshMRTemplate", self.methods(transport))
+
+    def test_confirm_writes_then_rereads(self) -> None:
+        final = [LINK_OLD] + NEW_LINKS
+        check = [envelope(attach_result()), envelope(fed_result(final))] + mr_read_script(hstore(final))[1:]
+        client, transport = client_with(self.preview_script([LINK_OLD], [LINK_OLD]) + [envelope(final)] + check)
+        result = client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS, confirm=True, what_to_update=["online"])
+        write = transport.calls[5]
+        self.assertEqual(write["body"]["method"], "MergeRequest.RefreshMRTemplate")
+        self.assertEqual(write["url"], "https://online.saby.ru/service/")
+        self.assertEqual(write["body"]["protocol"], server.INTERNAL_PROTOCOL)
+        self.assertEqual(write["body"]["params"], {"Документ": MR_DOC, "Ссылки": final, "ЧтоОбновлять": ["online"], "ЧтоТестировать": None})
+        self.assertTrue(result["written"])
+        self.assertTrue(result["links_saved"])
+        self.assertEqual(result["lost_links"], [])
+        self.assertIsNone(result["note"])
+        self.assertEqual(len(transport.script), 0)
+        self.assertFalse(client._write_scope)
+
+    def test_confirm_flags_lost_links(self) -> None:
+        final = [LINK_OLD] + NEW_LINKS[:1]
+        after = [envelope(attach_result()), envelope(fed_result(NEW_LINKS[:1]))] + mr_read_script(hstore(NEW_LINKS[:1]))[1:]
+        client, _transport = client_with(self.preview_script([LINK_OLD]) + [envelope(final)] + after + after)
+        with patch.object(server.time, "sleep"):
+            result = client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS[:1], confirm=True)
+        self.assertFalse(result["links_saved"])
+        self.assertEqual(result["lost_links"], [LINK_OLD])
+        self.assertIn("Check the document", result["note"])
+
+    def test_refuses_form_without_git(self) -> None:
+        client, transport = client_with(mr_read_script() + [envelope(fed_result(with_git=False))])
+        with self.assertRaises(SabyApiError):
+            client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS, confirm=True)
+        self.assertNotIn("MergeRequest.RefreshMRTemplate", self.methods(transport))
+
+    def test_validates_before_any_call(self) -> None:
+        client, transport = client_with([])
+        for links in ([], "https://git.sbis.ru/a/b/-/merge_requests/1", ["https://example.com/x"], [1], ["https://git.sbis.ru/a/b/-/merge_requests/1 x"]):
+            with self.assertRaises(ValueError):
+                client.save_merge_request_links(mr_document_id=MR_DOC, links=links)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.save_merge_request_links(mr_document_id=0, links=NEW_LINKS)
+        with self.assertRaises(ValueError):
+            client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS, confirm="yes")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            client.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS, what_to_update="online")  # type: ignore[arg-type]
+        self.assertEqual(transport.calls, [])
+
+    def test_create_links_failure_does_not_hide_the_created_requests(self) -> None:
+        urls = NEW_LINKS[:2]
+        client, _transport = client_with(mr_read_script() + [envelope(3663), envelope(urls), rpc_error("Нет прав")])
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000003, confirm=True)
+        self.assertTrue(result["created"])
+        self.assertEqual(result["merge_requests"], urls)
+        self.assertFalse(result["links_saved"])
+        self.assertIn("Нет прав", result["links_error"])
+        self.assertIn("save_merge_request_links", result["note"])
+        self.assertFalse(client._write_scope)
+
+
+TASK_URL = "https://online.saby.ru/opendoc.html?guid=01a0c0de-0000-7000-8000-000000000001&client=3"
+TASK_GUID = "01a0c0de-0000-7000-8000-000000000001"
+
+
+class MergeRequestDocumentTests(unittest.TestCase):
+    def methods(self, transport: ScriptedTransport) -> list[str]:
+        return [c["body"]["method"] for c in transport.calls]
+
+    def test_preview_reads_milestones_and_checks_branch(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES)), envelope(3663)])
+        result = client.create_merge_request_document(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, milestone=OLD_MILESTONES[0][1])
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента", "MergeRequest.CheckBranches"])
+        self.assertFalse(result["created"])
+        self.assertTrue(result["will_start_document"])
+        call = result["would_call"]
+        self.assertEqual(call["method"], "MergeRequest.CreateRequest")
+        self.assertEqual(call["url"], "https://online.saby.ru/automerge-facade/service/")
+        record = call["params"]["Фильтр"]
+        self.assertEqual([c["n"] for c in record["s"]], ["СсылкаНаЗадачу", "ВеткаGit", "Репозиторий", "ИмяВехи", "ЧтоОбновлять", "ЧтоТестировать", "СоздатьЧерновик"])
+        self.assertEqual(record["s"][4]["t"], {"n": "Массив", "t": "Строка"})
+        self.assertEqual(record["d"], [f"https://online.saby.ru/doc/{TASK_GUID}", BRANCH, "saby/wasaby-controls", OLD_MILESTONES[0][1], ["online"], None, False])
+
+    def test_refuses_milestone_the_task_is_not_in(self) -> None:
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES))])
+        result = client.create_merge_request_document(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, milestone="27.9999 x", confirm=True)
+        self.assertFalse(result["created"])
+        self.assertIn("not in the milestone", result["reason"])
+        self.assertEqual(self.methods(transport), ["Веха.НайтиВехиДокумента"])
+        client, transport = client_with([envelope(milestone_recordset([]))])
+        result = client.create_merge_request_document(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, confirm=True)
+        self.assertIn("no milestone", result["reason"])
+
+    def test_confirm_sends_one_create_request(self) -> None:
+        doc = "https://online.saby.ru/opendoc.html?guid=01a0c0de-0000-7000-8000-000000000002&client=3"
+        client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES)), envelope(3663), envelope(doc)])
+        result = client.create_merge_request_document(
+            task_url=f"https://online.saby.ru/doc/{TASK_GUID}?client=3", task_id=TASK_DOC, branch=BRANCH, what_to_test="Демо", draft=True, confirm=True
+        )
+        write = transport.calls[2]
+        self.assertEqual(write["body"]["method"], "MergeRequest.CreateRequest")
+        self.assertEqual(write["url"], "https://online.saby.ru/automerge-facade/service/")
+        self.assertEqual(write["body"]["params"]["Фильтр"]["d"], [f"https://online.saby.ru/doc/{TASK_GUID}", BRANCH, "saby/wasaby-controls", None, ["online"], "Демо", True])
+        self.assertEqual(transport.calls[1]["body"]["params"]["ИмяВехи"], OLD_MILESTONES[0][1])
+        self.assertTrue(result["created"])
+        self.assertEqual(result["document_url"], doc)
+        self.assertFalse(result["will_start_document"])
+        self.assertFalse(client._write_scope)
+
+    def test_validates_before_any_call(self) -> None:
+        client, transport = client_with([])
+        bad = [
+            dict(task_url="https://online.saby.ru/page/tasks", task_id=TASK_DOC, branch=BRANCH),
+            dict(task_url=TASK_URL, task_id=0, branch=BRANCH),
+            dict(task_url=TASK_URL, task_id=TASK_DOC, branch="bad branch"),
+            dict(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, draft="no"),
+            dict(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, confirm=1),
+            dict(task_url=TASK_URL, task_id=TASK_DOC, branch=BRANCH, what_to_update=["a", "b", "c", "d", "e", "f"]),
+        ]
+        for kwargs in bad:
+            with self.assertRaises(ValueError):
+                client.create_merge_request_document(**kwargs)  # type: ignore[arg-type]
+        self.assertEqual(transport.calls, [])
+
+    def test_tool_wrappers_use_the_client(self) -> None:
+        client, transport = client_with(mr_read_script() + [envelope(fed_result())])
+        server.set_client(client)
+        try:
+            result = server.save_merge_request_links(mr_document_id=MR_DOC, links=NEW_LINKS)
+            self.assertFalse(result["written"])
+            with self.assertRaises(ToolError):
+                server.create_merge_request_document(task_url="x", task_id=TASK_DOC, branch=BRANCH)
+        finally:
+            server.set_client(None)
+        tools = {tool.name: tool for tool in server.mcp._tool_manager.list_tools()}
+        for name in ("save_merge_request_links", "create_merge_request_document"):
+            self.assertFalse(tools[name].annotations.read_only_hint)
+            self.assertIn("confirm", tools[name].parameters["properties"])
 
 
 if __name__ == "__main__":
