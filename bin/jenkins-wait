@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Ждёт сборку Jenkins и завершается, когда она закончилась. См. jenkins-wait --help и AGENTS.md.
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+exec uv run --no-project --quiet --python "${SABY_MCP_PYTHON:-3.13}" "$ROOT/tools/jenkins_wait.py" "$@"
