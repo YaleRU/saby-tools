@@ -45,8 +45,12 @@ vpn-wait-down 30
 Перед написанием или правкой JS/TS-кода Saby/wasaby-controls, при работе с замечаниями ревью и перед пушем прочитайте
 [skills/saby-code-quality/SKILL.md](skills/saby-code-quality/SKILL.md): чек-лист утечек памяти, проверка вызывающих
 при смене контракта, правила ответа на замечания, критерии «исправлено», правила тестов.
-Установщик копирует этот файл в `~/.cursor/skills/saby-code-quality/SKILL.md` (Windows: `%USERPROFILE%\.cursor\skills\...`),
-откуда Cursor загружает его сам. Если вы не Cursor, читайте файл из репозитория.
+Для веток и коммитов читайте [skills/saby-git/SKILL.md](skills/saby-git/SKILL.md): имя ветки `main_branch/class/prefix/token`,
+ссылка на задачу в коммите, порядок доброски при конфликтах. Для сборки, тестов и стенда читайте
+[skills/saby-wasaby-cli/SKILL.md](skills/saby-wasaby-cli/SKILL.md) и его `references/`.
+Установщик копирует каждый навык из `skills/` целиком в `~/.cursor/skills/<имя>/` (Windows: `%USERPROFILE%\.cursor\skills\...`),
+вместе с подпапкой `references/`, откуда Cursor загружает их сам. Вручную правленые файлы он не перезаписывает без `--force`.
+Если вы не Cursor, читайте файлы из репозитория.
 
 ## Прочее
 

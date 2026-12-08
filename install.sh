@@ -47,7 +47,7 @@ if [ -f "$("$ST" paths | awk '$1=="ca"{print $2}')" ]; then echo "уже ест�
 elif "$ST" ca-fetch 2>/dev/null; then :
 else echo "не скачан (нужен VPN). Позже: saby-tools ca-fetch"; fi
 
-step "Навыки для ИИ-агента (~/.cursor/skills: правила качества кода Saby)"
+step "Навыки для ИИ-агента (~/.cursor/skills: правила качества кода, git, wasaby-cli)"
 uv run --no-project --python 3.13 python "$ROOT/tools/install_skills.py" || echo "Навыки не установлены — см. сообщение выше."
 
 step "Конфиг MCP-клиента"

@@ -222,5 +222,96 @@ class InstallSkillsTests(unittest.TestCase):
             self.assertEqual(self.dest.read_text(encoding="utf-8"), "v2")
 
 
+class InstallAllSkillsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        self.root = self.home / ".cursor" / "skills"
+        self.names = sorted(p.name for p in install_skills.REPO_SKILLS.iterdir() if (p / "SKILL.md").is_file())
+
+    def test_repo_has_expected_skills_and_frontmatter_matches_dir(self):
+        self.assertEqual(self.names, ["saby-code-quality", "saby-git", "saby-wasaby-cli"])
+        for n in self.names:
+            head = (install_skills.REPO_SKILLS / n / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
+            self.assertIn(f"name: {n}\n", head)
+            self.assertIn("description:", head)
+
+    def test_copied_skills_name_source_and_commit(self):
+        for n in ("saby-git", "saby-wasaby-cli"):
+            text = (install_skills.REPO_SKILLS / n / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("Источник: git.sbis.ru/on.elifantev/saby-skills (master acd9633)", text)
+
+    def test_main_installs_every_skill_with_subfolders(self):
+        self.assertEqual(install_skills.main(["--home", str(self.home)]), 0)
+        for n in self.names:
+            self.assertTrue((self.root / n / "SKILL.md").is_file(), n)
+        cli = self.root / "saby-wasaby-cli"
+        for f in ("COMMANDS.md", "BL_MOCKS.md"):
+            self.assertEqual((cli / "references" / f).read_bytes(),
+                             (install_skills.REPO_SKILLS / "saby-wasaby-cli" / "references" / f).read_bytes())
+
+    def test_rerun_is_unchanged_for_all(self):
+        install_skills.main(["--home", str(self.home)])
+        for n in self.names:
+            self.assertEqual(install_skills.install_skill(install_skills.REPO_SKILLS / n, self.root), "unchanged")
+
+    def test_edited_reference_is_protected_and_force_backs_up(self):
+        install_skills.main(["--home", str(self.home)])
+        ref = self.root / "saby-wasaby-cli" / "references" / "COMMANDS.md"
+        ref.write_text("my edit", encoding="utf-8")
+        src = install_skills.REPO_SKILLS / "saby-wasaby-cli"
+        details: list = []
+        self.assertEqual(install_skills.install_skill(src, self.root, details=details), "skipped")
+        self.assertIn(("references/COMMANDS.md", "skipped"), details)
+        self.assertEqual(ref.read_text(encoding="utf-8"), "my edit")
+        self.assertEqual(install_skills.install_skill(src, self.root, force=True), "replaced")
+        backups = list(ref.parent.glob("COMMANDS.md.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "my edit")
+        self.assertEqual(ref.read_bytes(), (src / "references" / "COMMANDS.md").read_bytes())
+
+    def test_new_file_in_source_is_added_and_old_updated(self):
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "demo"
+            (src / "references").mkdir(parents=True)
+            (src / "SKILL.md").write_text("v1", encoding="utf-8")
+            install_skills.install_skill(src, self.root)
+            (src / "SKILL.md").write_text("v2", encoding="utf-8")
+            (src / "references" / "a.md").write_text("a", encoding="utf-8")
+            self.assertEqual(install_skills.install_skill(src, self.root), "updated")
+            self.assertEqual((self.root / "demo" / "SKILL.md").read_text(encoding="utf-8"), "v2")
+            self.assertEqual((self.root / "demo" / "references" / "a.md").read_text(encoding="utf-8"), "a")
+
+    def test_old_manifest_format_still_allows_update(self):
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "demo"
+            src.mkdir()
+            (src / "SKILL.md").write_text("v1", encoding="utf-8")
+            install_skills.install_skill(src, self.root)
+            import hashlib
+            m = self.root / "demo" / install_skills.MANIFEST
+            m.write_text(json.dumps({"sha256": hashlib.sha256(b"v1").hexdigest(), "source": "saby-tools"}))
+            (src / "SKILL.md").write_text("v2", encoding="utf-8")
+            self.assertEqual(install_skills.install_skill(src, self.root), "updated")
+
+    def test_skill_files_have_no_secrets(self):
+        import re
+        bad = re.compile(r"(?i)(password|api[_-]?token|secret)\s*[=:]\s*['\"]?[A-Za-z0-9+/_-]{12,}")
+        for f in install_skills.REPO_SKILLS.rglob("*.md"):
+            self.assertIsNone(bad.search(f.read_text(encoding="utf-8")), str(f))
+
+    def test_code_quality_has_severity_and_mistakes_table(self):
+        text = (install_skills.REPO_SKILLS / "saby-code-quality" / "SKILL.md").read_text(encoding="utf-8")
+        for code, lvl in (("SUB-01", "HIGH"), ("LIF-03", "MEDIUM"), ("CAP-01", "LOW")):
+            self.assertIn(f"- {code} ({lvl}).", text)
+        self.assertIn("Частые ошибки при ревью утечек", text)
+
+    def test_wasaby_cli_has_stand_knowledge(self):
+        text = (install_skills.REPO_SKILLS / "saby-wasaby-cli" / "SKILL.md").read_text(encoding="utf-8")
+        for s in ("--maxWorkers=2", "--workerIdleMemoryLimit=512MB", "buildOnChangeWatcher", "ошибка окружения"):
+            self.assertIn(s, text)
+
+
 if __name__ == "__main__":
     unittest.main()
