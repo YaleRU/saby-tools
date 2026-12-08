@@ -1,0 +1,174 @@
+"""Тесты saby-tools без сети: uv run --no-project --python 3.13 -m unittest discover -s tests"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import jenkins_mcp  # noqa: E402
+import jenkins_wait  # noqa: E402
+import sabycfg  # noqa: E402
+import saby_tools  # noqa: E402
+
+
+class FakeClient:
+    def __init__(self, seq):
+        self.seq = list(seq)
+        self.calls = []
+
+    def get_build(self, job, number=None):
+        self.calls.append(number)
+        item = self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
+        if isinstance(item, Exception):
+            raise item
+        return dict(item)
+
+
+def b(n, building, result=None):
+    return {"number": n, "building": building, "result": result, "url": f"http://ci/job/x/{n}/"}
+
+
+def run_wait(client, **kw):
+    out, sleeps = [], []
+    kw.setdefault("interval", 10)
+    kw.setdefault("timeout", 100)
+    t = [0.0]
+
+    def sleep(s):
+        sleeps.append(s)
+        t[0] += s
+    code = jenkins_wait.cmd_wait(client, "x", kw.pop("number", 5), out=out.append, sleep=sleep, clock=lambda: t[0], **kw)
+    return code, out, sleeps
+
+
+class WaitTests(unittest.TestCase):
+    def test_finished_success_exits_without_sleep(self):
+        code, out, sleeps = run_wait(FakeClient([b(5, False, "SUCCESS")]))
+        self.assertEqual(code, 0)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(out[-1].startswith("RESULT=SUCCESS build=5"))
+
+    def test_running_then_failure(self):
+        code, out, sleeps = run_wait(FakeClient([b(5, True), b(5, True), b(5, False, "FAILURE")]))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(sleeps), 2)
+        self.assertIn("RESULT=FAILURE", out[-1])
+
+    def test_timeout(self):
+        code, out, _ = run_wait(FakeClient([b(5, True)]), timeout=35)
+        self.assertEqual(code, 2)
+        self.assertTrue(out[-1].startswith("RESULT=TIMEOUT"))
+
+    def test_errors_reset_and_limit(self):
+        err = RuntimeError("boom")
+        code, _, _ = run_wait(FakeClient([err, b(5, True), err, b(5, False, "SUCCESS")]), max_errors=2)
+        self.assertEqual(code, 0)
+        code, out, _ = run_wait(FakeClient([err]), max_errors=3)
+        self.assertEqual(code, 3)
+        self.assertTrue(out[-1].startswith("RESULT=CHECK_FAILED"))
+
+    def test_last_build_is_pinned(self):
+        c = FakeClient([b(7, True), b(7, False, "SUCCESS")])
+        code, _, _ = run_wait(c, number=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(c.calls, [None, 7])
+
+    def test_after_waits_for_new_build(self):
+        c = FakeClient([b(12, False, "SUCCESS"), b(13, True), b(13, False, "UNSTABLE")])
+        code, out, _ = run_wait(c, number=None, after=12)
+        self.assertEqual(code, 1)
+        self.assertEqual(c.calls, [None, None, 13])
+        self.assertIn("RESULT=UNSTABLE build=13", out[-1])
+
+    def test_after_started_only(self):
+        c = FakeClient([b(12, False, "SUCCESS"), b(13, True)])
+        code, out, _ = run_wait(c, number=None, after=12, started_only=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(out[-1].startswith("RESULT=STARTED build=13"))
+
+
+class StatusTests(unittest.TestCase):
+    def test_status_lines(self):
+        out = []
+        self.assertEqual(jenkins_wait.cmd_status(FakeClient([b(10, False, "SUCCESS")]), "x", 10, None, out.append), 0)
+        self.assertTrue(out[-1].startswith("finished=true result=SUCCESS build=10"))
+        self.assertEqual(jenkins_wait.cmd_status(FakeClient([b(12, True)]), "x", 12, None, out.append), 1)
+        self.assertTrue(out[-1].startswith("finished=false"))
+        self.assertEqual(jenkins_wait.cmd_status(FakeClient([b(12, True)]), "x", None, 12, out.append), 1)
+        self.assertIn("started=false", out[-1])
+        self.assertEqual(jenkins_wait.cmd_status(FakeClient([RuntimeError("x")]), "x", 1, None, out.append), 3)
+
+    def test_usage_errors(self):
+        self.assertEqual(jenkins_wait.main(["wait", "job", "12", "--after", "3"]), 64)
+        self.assertEqual(jenkins_wait.main(["wait", "job", "--started"]), 64)
+        self.assertEqual(jenkins_wait.parse_duration("5m"), 300)
+        self.assertEqual(jenkins_wait.parse_duration("90"), 90)
+
+
+class JobRefTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(jenkins_mcp.parse_job_ref("a/b%2Fc"), ("a/b%2Fc", None))
+        url = "http://ci-platform.sbis.ru/job/branch_x/job/26.6211%252Fbugfix%252Fu%252F1-x/12/"
+        self.assertEqual(jenkins_mcp.parse_job_ref(url), ("branch_x/26.6211%2Fbugfix%2Fu%2F1-x", 12))
+        self.assertEqual(jenkins_wait.resolve(url, None), ("branch_x/26.6211%2Fbugfix%2Fu%2F1-x", 12))
+        self.assertEqual(jenkins_wait.resolve(url, "last")[1], None)
+
+    def test_sse_body(self):
+        body = 'id: 1\nevent: message\ndata: {"jsonrpc":"2.0","id":3,"result":{"ok":1}}\n\n'
+        self.assertEqual(jenkins_mcp._parse_body(body)["result"], {"ok": 1})
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = {"SABY_TOOLS_HOME": self.tmp.name}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_secret_goes_to_secrets_file_0600(self):
+        p = sabycfg.set_value("JENKINS_API_TOKEN", "abc def", self.env)
+        self.assertEqual(p.name, "secrets.env")
+        if os.name == "posix":
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        p2 = sabycfg.set_value("JENKINS_USER", "ii.ivanov", self.env)
+        self.assertEqual(p2.name, "config.env")
+        s = sabycfg.load_settings(self.env)
+        self.assertEqual(s["JENKINS_API_TOKEN"], "abc def")
+        self.assertEqual(s["JENKINS_USER"], "ii.ivanov")
+        s = sabycfg.load_settings({**self.env, "JENKINS_USER": "env.user"})
+        self.assertEqual(s["JENKINS_USER"], "env.user")
+        sabycfg.set_value("JENKINS_USER", "", self.env)
+        self.assertNotIn("JENKINS_USER", sabycfg.load_env_file(p2))
+
+    def test_parse_env(self):
+        d = sabycfg.parse_env_text('# c\nexport A="x y"\nB=\'q\'\n1BAD=1\nnoeq\n')
+        self.assertEqual(d, {"A": "x y", "B": "q"})
+
+    def test_mask(self):
+        self.assertEqual(sabycfg.mask("SABY_PASSWORD", "p"), "*** (задано)")
+        self.assertEqual(sabycfg.mask("SABY_LOGIN", "l"), "l")
+
+
+class McpConfigTests(unittest.TestCase):
+    def test_no_secrets_and_merge(self):
+        gen = saby_tools.mcp_config("cursor")
+        self.assertEqual(set(gen["mcpServers"]), {"saby-tasks", "jenkins", "tensor-search"})
+        text = json.dumps(gen)
+        for bad in ("PASSWORD", "TOKEN", "Basic ", "Bearer "):
+            self.assertNotIn(bad, text)
+        self.assertEqual(saby_tools.mcp_config("vscode")["servers"]["jenkins"]["type"], "stdio")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mcp.json"
+            p.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+            backup = saby_tools.merge_config(p, gen)
+            data = json.loads(p.read_text())
+            self.assertIn("other", data["mcpServers"])
+            self.assertIn("jenkins", data["mcpServers"])
+            self.assertTrue(backup.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
