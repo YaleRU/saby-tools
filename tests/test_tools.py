@@ -231,7 +231,7 @@ class InstallAllSkillsTests(unittest.TestCase):
         self.names = sorted(p.name for p in install_skills.REPO_SKILLS.iterdir() if (p / "SKILL.md").is_file())
 
     def test_repo_has_expected_skills_and_frontmatter_matches_dir(self):
-        self.assertEqual(self.names, ["saby-code-quality", "saby-git", "saby-wasaby-cli"])
+        self.assertEqual(self.names, ["saby-code-quality", "saby-dev-tools", "saby-git", "saby-wasaby-cli"])
         for n in self.names:
             head = (install_skills.REPO_SKILLS / n / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
             self.assertIn(f"name: {n}\n", head)
@@ -311,6 +311,51 @@ class InstallAllSkillsTests(unittest.TestCase):
         text = (install_skills.REPO_SKILLS / "saby-wasaby-cli" / "SKILL.md").read_text(encoding="utf-8")
         for s in ("--maxWorkers=2", "--workerIdleMemoryLimit=512MB", "buildOnChangeWatcher", "ошибка окружения"):
             self.assertIn(s, text)
+
+    def test_dev_tools_skill_is_installed_with_script_and_has_source(self):
+        install_skills.main(["--home", str(self.home)])
+        base = self.root / "saby-dev-tools"
+        for f in ("SKILL.md", "references/config.md", "references/mr-flow.md", "scripts/branch_rules.py"):
+            self.assertTrue((base / f).is_file(), f)
+        text = (install_skills.REPO_SKILLS / "saby-dev-tools" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("git.sbis.ru/sbis/dev-tools", text)
+        self.assertIn("5a3a2d9", text)
+        self.assertFalse(list((install_skills.REPO_SKILLS / "saby-dev-tools").rglob("secrets.json")))
+
+
+class DevToolsBranchRulesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = Path(__file__).resolve().parent.parent / "skills" / "saby-dev-tools" / "scripts" / "branch_rules.py"
+        spec = importlib.util.spec_from_file_location("branch_rules", path)
+        cls.br = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.br)
+
+    def test_rc_exact_then_nearest_higher_then_none(self):
+        b = ["rc-26.6100", "rc-26.6211", "rc-26.6250", "rc-26.6300", "rc-27.1000", "rc-26.5999"]
+        self.assertEqual(self.br.target_rc_branch(b, "rc-26.6211"), "rc-26.6211")
+        self.assertEqual(self.br.target_rc_branch(["rc-26.6300", "rc-26.6250"], "rc-26.6211"), "rc-26.6250")
+        self.assertIsNone(self.br.target_rc_branch(["rc-26.6100", "rc-27.1000"], "rc-26.6211"))
+        self.assertIsNone(self.br.target_rc_branch(["rc-26.5999"], "rc-26.6211"))
+
+    def test_work_branch_and_mask(self):
+        self.assertEqual(self.br.work_branch("rc-26.6211", "feature/u/t"), "26.6211/feature/u/t")
+        self.assertEqual(self.br.work_branch("rc-26.6211", "/feature/u/t"), "26.6211/feature/u/t")
+        self.assertEqual(self.br.branch_mask("26.6211/feature/u/t"), "26.6211")
+
+    def test_milestone_order(self):
+        ms = ["26.6211 Cloud-Control (26.6211 Platforma)", "26.6211 online/inside (26.6211 Platforma)",
+              "26.6211 online/inside (x)", "26.6211 Other"]
+        pick = self.br.pick_milestone
+        self.assertEqual(pick("26.6211", "a/b", ms, platform=True), "26.6211 online/inside (26.6211 Platforma)")
+        self.assertEqual(pick("26.6211", "a/b", ms), "26.6211 online/inside (26.6211 Platforma)")
+        self.assertEqual(pick("26.6211", "a/b", ["26.6211 Cloud-Control (a)", "26.6211 online/inside (x)"]),
+                         "26.6211 online/inside (x)")
+        self.assertEqual(pick("26.6211", "sbis/cloud", ["26.6211 Cloud-Control (a)", "26.6211 online/inside (x)"]),
+                         "26.6211 Cloud-Control (a)")
+        self.assertEqual(pick("26.6211", "a/b", ["26.6211 Other"]), "26.6211 Other")
+        self.assertIsNone(pick("26.6211", "a/b", ["26.6100 Other"]))
 
 
 if __name__ == "__main__":
