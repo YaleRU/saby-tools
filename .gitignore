@@ -1,0 +1,50 @@
+# --- Python / Node ---
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.pytest_cache/
+
+# --- секреты и личные данные: никогда не коммитить ---
+.env
+.env.*
+*.env
+secrets*
+# шаблоны без значений разрешены
+!config/*.example.env
+*.ovpn
+*.pem
+*.crt
+*.cer
+*.key
+*.p12
+*.pfx
+*.jks
+*.kdbx
+id_rsa*
+id_ed25519*
+mcp-token
+*token*
+!**/*token*.md
+session
+*session*
+saby-session*
+saby-cred*
+saby-pending*
+.session-*
+login
+otp
+*.otp
+cookies*
+*.cookie
+mcp.json
+.cursor/
+.vscode/mcp.json
+claude_desktop_config.json
+
+# --- рабочие файлы VPN и логи ---
+*.log
+*.pid
+*.sock
+status
+vpn-state/
