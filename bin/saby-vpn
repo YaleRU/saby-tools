@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Linux: VPN Тензора (OpenVPN, опционально через Stunnel) с одноразовым кодом. См. README.
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+exec bash "$ROOT/vpn/linux/saby-vpn.sh" "$@"
