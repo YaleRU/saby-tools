@@ -231,7 +231,7 @@ class InstallAllSkillsTests(unittest.TestCase):
         self.names = sorted(p.name for p in install_skills.REPO_SKILLS.iterdir() if (p / "SKILL.md").is_file())
 
     def test_repo_has_expected_skills_and_frontmatter_matches_dir(self):
-        self.assertEqual(self.names, ["saby-code-quality", "saby-dev-tools", "saby-git", "saby-wasaby-cli"])
+        self.assertEqual(self.names, ["saby-code-quality", "saby-git", "saby-wasaby-cli"])
         for n in self.names:
             head = (install_skills.REPO_SKILLS / n / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
             self.assertIn(f"name: {n}\n", head)
@@ -314,20 +314,20 @@ class InstallAllSkillsTests(unittest.TestCase):
 
     def test_dev_tools_skill_is_installed_with_script_and_has_source(self):
         install_skills.main(["--home", str(self.home)])
-        base = self.root / "saby-dev-tools"
-        for f in ("SKILL.md", "references/config.md", "references/mr-flow.md", "scripts/branch_rules.py"):
+        base = self.root / "saby-git"
+        for f in ("SKILL.md", "references/dev-tools.md", "references/dev-tools-config.md", "references/dev-tools-mr-flow.md", "scripts/branch_rules.py"):
             self.assertTrue((base / f).is_file(), f)
-        text = (install_skills.REPO_SKILLS / "saby-dev-tools" / "SKILL.md").read_text(encoding="utf-8")
+        text = (install_skills.REPO_SKILLS / "saby-git" / "references" / "dev-tools.md").read_text(encoding="utf-8")
         self.assertIn("git.sbis.ru/sbis/dev-tools", text)
         self.assertIn("5a3a2d9", text)
-        self.assertFalse(list((install_skills.REPO_SKILLS / "saby-dev-tools").rglob("secrets.json")))
+        self.assertFalse(list((install_skills.REPO_SKILLS / "saby-git").rglob("secrets.json")))
 
 
 class DevToolsBranchRulesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import importlib.util
-        path = Path(__file__).resolve().parent.parent / "skills" / "saby-dev-tools" / "scripts" / "branch_rules.py"
+        path = Path(__file__).resolve().parent.parent / "skills" / "saby-git" / "scripts" / "branch_rules.py"
         spec = importlib.util.spec_from_file_location("branch_rules", path)
         cls.br = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.br)
