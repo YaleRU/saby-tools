@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Ждать обрыва VPN Тензора. См. README.
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+exec bash "$ROOT/vpn/linux/vpn-wait-down.sh" "$@"

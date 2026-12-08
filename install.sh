@@ -25,7 +25,7 @@ if command -v npx >/dev/null; then node --version; else echo "Node.js не на�
 
 step "Команды в ~/.local/bin"
 mkdir -p "$HOME/.local/bin"
-for c in saby-tools jenkins-wait saby-vpn; do ln -sfn "$ROOT/bin/$c" "$HOME/.local/bin/$c"; echo "  $c -> $ROOT/bin/$c"; done
+for c in saby-tools jenkins-wait saby-vpn vpn-wait-down; do ln -sfn "$ROOT/bin/$c" "$HOME/.local/bin/$c"; echo "  $c -> $ROOT/bin/$c"; done
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Добавьте в PATH: export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
 ST="$ROOT/bin/saby-tools"
 

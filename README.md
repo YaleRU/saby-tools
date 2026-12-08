@@ -10,7 +10,8 @@
 | **saby-tasks** (`saby-mcp/`) | MCP-сервер только для чтения: ваши задачи, вехи, диалоги, календарь, планы работ и проекты на online.saby.ru. Ничего не создаёт и не меняет. Вход по логину и паролю, при необходимости — код из SMS. Подробно: [saby-mcp/README.md](saby-mcp/README.md). |
 | **jenkins** | Официальный Jenkins MCP на `https://ci-platform.sbis.ru/mcp-server/mcp` (сборки, логи, тесты). Подключается через `mcp-remote` с вашим пользователем и API-токеном Jenkins. |
 | **tensor-search** | Поиск по коду Тензора `https://s.tensor.ru/mcp` (`search_code`, `get_branches`, `get_extensions`). |
-| **jenkins-wait** | Скрипт: сам опрашивает сборку и завершается, когда она закончилась. Агент запускает его в фоне и не тратит токены на ожидание. |
+| **jenkins-wait** | Скрипт: сам опрашивает сборку и завершается, когда она закончилась. Агент запускает его в фоне и не тратит токены на ожидание.
+| **vpn-wait-down** | Linux: скрипт ждёт, пока VPN отвалится, и завершается. Агент запускает его в фоне и не проверяет VPN по расписанию. | |
 | **saby-vpn** | Linux: OpenVPN (при необходимости через Stunnel) с одноразовым кодом, split routing `10.0.0.0/8` и split DNS. Windows: проверка сети и запуск штатного клиента / DualVpn. |
 | **saby-tools** | CLI: `init`, `doctor`, `mcp-config`, `ca-fetch`, `run-mcp`, `jenkins`. |
 
@@ -144,6 +145,25 @@ split DNS: корпоративные зоны (`sbis.ru`, `tensor.ru`, `saby.ru
 Используется `systemd-resolved`, если он есть, иначе локальный `dnsmasq` (`VPN_DNS_MODE`). Процессы
 отвязаны от терминала и переживают его закрытие. Нужны `openvpn`, `sudo`, при Stunnel — `stunnel`.
 
+
+## Ожидание обрыва VPN
+
+Linux. Скрипт сам проверяет VPN и завершается, когда тот отвалился. Агент запускает его фоновой командой и смотрит результат только после выхода. Пока скрипт спит, токены не тратятся. Скрипт не переподключает VPN и не спрашивает код.
+
+```bash
+vpn-wait-down        # проверять раз в 60 секунд
+vpn-wait-down 30     # свой интервал в секундах
+```
+
+VPN считается поднятым, если работает процесс `openvpn` и у интерфейса `tun` или `tap` есть адрес `10.x`. Если VPN уже не поднят, скрипт выходит сразу.
+
+| Код выхода | Значение |
+|---|---|
+| 0 | VPN не поднят |
+| 64 | ошибка аргументов |
+
+Последняя строка: `DOWN: VPN is not up`.
+
 ## Ожидание сборки Jenkins
 
 ```bash
@@ -189,7 +209,7 @@ saby-tools doctor
 
 ```
 install.ps1, install.sh      установщики
-bin/                         команды: saby-tools, jenkins-wait, saby-vpn (+ .cmd для Windows)
+bin/                         команды: saby-tools, jenkins-wait, saby-vpn, vpn-wait-down (+ .cmd для Windows)
 tools/                       saby_tools.py (CLI), jenkins_mcp.py (клиент Jenkins MCP), jenkins_wait.py, sabycfg.py
 saby-mcp/                    MCP-сервер задач Saby (копия YaleRU/saby-mcp, см. SOURCE.md)
 vpn/linux/                   saby-vpn.sh, connect.py
