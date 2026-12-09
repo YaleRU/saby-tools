@@ -47,11 +47,13 @@
 
 ## Отличие от MCP saby-tasks
 
-| | dev-tools | MCP `create_merge_request` |
-|---|---|---|
-| Метод | `MergeRequest.CreateRequest` | `MergeRequest.CreateRequests` |
-| Вход | ссылка на задачу, ветка, репозиторий, веха, что обновлять и тестировать | проект, ветка, заголовок, описание, веха из документа «Merge request» |
-| Веха | подбирается скриптом | берётся из документа, ветка проверяется `MergeRequest.CheckBranches` |
-| Защита | нет предпросмотра | сначала `preview_merge_request`, запись только с `confirm=true` |
+| | dev-tools | MCP `create_merge_request` | MCP `create_merge_request_document` |
+|---|---|---|---|
+| Метод | `MergeRequest.CreateRequest` | `MergeRequest.CreateRequests` | `MergeRequest.CreateRequest` |
+| Вход | ссылка на задачу, ветка, репозиторий, веха, что обновлять и тестировать | проект, ветка, заголовок, описание, веха из документа «Merge request» | ссылка на задачу, её id, ветка, репозиторий, веха, что обновлять и тестировать, черновик |
+| Веха | подбирается скриптом | берётся из документа, ветка проверяется `MergeRequest.CheckBranches` | должна быть среди вех задачи; если не задана, её выбирает Saby |
+| Документ и ссылки | Saby создаёт документ, создаёт MR и записывает ссылки через `MergeRequest.RefreshMRTemplate`, затем запускает документ | MCP создаёт связанный документ, а после `CreateRequests` записывает ссылки через `RefreshMRTemplate` | тот же путь, что у dev-tools: Saby создаёт документ, MR и записывает ссылки; без `draft=true` документ запускается |
+| Защита | нет предпросмотра | сначала `preview_merge_request`, запись только с `confirm=true` | при `confirm=false` показывает вызов и ничего не пишет; запись только с `confirm=true` |
 
-Это два разных пути одного сервиса automerge-facade. Заменять один другим без проверки нельзя: я их сопоставил только по коду.
+`create_merge_request` и dev-tools — два разных пути одного сервиса automerge-facade. Заменять один другим без проверки нельзя: их сопоставили только по коду.
+`create_merge_request_document` повторяет вызов dev-tools. Его не вызывают для задачи, у которой документ «Merge request» и MR уже созданы: Saby создаст второй документ и второй набор MR. Ссылки в уже созданный документ записывает `save_merge_request_links`.
