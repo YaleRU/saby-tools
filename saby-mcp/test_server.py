@@ -943,7 +943,7 @@ def event(uid: str, start: str, end: str, title: str, *, mine: bool = True, guid
     info = [{"FullName": f"Участник {i}"} for i in range(people)]
     return [
         uid, start, end, title + "\nвторая строка", "Рабочий календарь" if mine else "Дежурства", "Совещание" if guid else None,
-        "Кузнецов К.А.", mine, full_day, guid,
+        "Иванов И.И.", mine, full_day, guid,
         {"ParticipantCount": people, "ParticipantsInfo": info}, {"auth_person_is_calendar_owner": mine},
     ]
 
@@ -994,7 +994,7 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(mover["end"], "2026-12-07T14:00:00+03:00")
         self.assertEqual(mover["type"], "Совещание")
         self.assertTrue(mover["mine"])
-        self.assertEqual(mover["organizer"], "Кузнецов К.А.")
+        self.assertEqual(mover["organizer"], "Иванов И.И.")
         self.assertEqual(mover["participants"], {"count": 3, "names": ["Участник 0", "Участник 1", "Участник 2"]})
         self.assertEqual(mover["url"], "https://online.saby.ru/opendoc.html?guid=g-2&client=3")
         self.assertFalse(result["events"][0]["mine"])
@@ -1070,6 +1070,8 @@ class GuardTests(unittest.TestCase):
                 "СБИС.ПрочитатьДокумент",
                 "СБИС.СписокИзменений",
                 "Задача.Список",
+                "СтатистикаЭДО.КоличествоЗавершенныхСобытийПоРегламентам",
+                "СлужЗап.СписокВнутренних",
                 "Веха.СписокВех",
                 "MessageDialogs.List",
                 "EventAggregator.EventListDayDynamic",
@@ -1129,8 +1131,11 @@ class GuardTests(unittest.TestCase):
                 "add_task_to_milestone",
                 "save_merge_request_links",
                 "create_merge_request_document",
+                "task_report",
             },
         )
+        for name in ("report", "year", "date_from", "date_to", "regulations", "include_items", "max_items", "employee_id"):
+            self.assertIn(name, tools["task_report"].parameters["properties"])
         self.assertIn("status", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("limit", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("milestone", tools["list_my_tasks"].parameters["properties"])
@@ -1757,7 +1762,7 @@ def plan_recordset(names: list[str], rows: list[list[Any]], n: Any = False) -> d
 class WorkPlanTests(unittest.TestCase):
     def plan_head(self) -> dict[str, Any]:
         names = ["@Документ", "Проект.ПланДатаНач", "Проект.ПланДатаКнц", "Проект.ОбъектПланирования", "РП.Название"]
-        return {"f": 0, "d": [500, "2026-12-01", "2026-12-31", 900, "декабрь 2026, Команда"], "s": [{"n": c, "t": "Строка"} for c in names], "_type": "record"}
+        return {"f": 0, "d": [500, "2026-12-01", "2026-12-31", 977, "декабрь 2026, Списки"], "s": [{"n": c, "t": "Строка"} for c in names], "_type": "record"}
 
     def test_plan_items_are_grouped_by_employee_with_capacity(self) -> None:
         sched = {
@@ -1770,13 +1775,13 @@ class WorkPlanTests(unittest.TestCase):
         items = plan_recordset(
             names,
             [
-                ["777", True, None, None, "Орлов Павел", 3.0, 0.5, None, sched, None],
+                ["777", True, None, None, "Петров Пётр", 3.0, 0.5, None, sched, None],
                 ["11777", None, 11, 9001, "Горячие клавиши", 2.5, None, 1, None, None],
                 ["12777", None, 12, 9002, "Статья в wi", 0.5, None, 2, None, None],
                 ['{"s": 777}', True, None, None, "Вне плана", None, 0.5, None, None, None],
             ],
         )
-        unplanned = plan_recordset(["@Лицо", "Название", "Время", "Всего", "ВремяВТекущемПлане", "ВремяВДругихПланах"], [[[777], "Орлов Павел", 15.0, 18.0, 3.0, 0.0]])
+        unplanned = plan_recordset(["@Лицо", "Название", "Время", "Всего", "ВремяВТекущемПлане", "ВремяВДругихПланах"], [[[777], "Петров Пётр", 15.0, 18.0, 3.0, 0.0]])
         client, transport = client_with([envelope(self.plan_head()), envelope(items), envelope(unplanned)])
         result = client.get_work_plan(500)
         methods = [c["body"]["method"] for c in transport.calls]
@@ -1786,10 +1791,10 @@ class WorkPlanTests(unittest.TestCase):
         types = {col["n"]: col["t"] for col in flt["s"]}
         self.assertEqual(types["ПланДатаНач"], "Дата")
         values = dict(zip([col["n"] for col in flt["s"]], flt["d"]))
-        self.assertEqual((values["ИдПлана"], values["ИдОП"], values["ПланДатаКнц"]), (500, 900, "2026-12-31"))
+        self.assertEqual((values["ИдПлана"], values["ИдОП"], values["ПланДатаКнц"]), (500, 977, "2026-12-31"))
         self.assertEqual(len(result["employees"]), 1)
         person = result["employees"][0]
-        self.assertEqual(person["name"], "Орлов Павел")
+        self.assertEqual(person["name"], "Петров Пётр")
         self.assertEqual(person["capacity"]["working_days"], 18.0)
         self.assertEqual(person["capacity"]["vacation_plan_days"], 4)
         self.assertEqual(person["capacity"]["vacation_periods"], ["28.12 - 30.12 (3 раб.)"])
@@ -1804,17 +1809,17 @@ class WorkPlanTests(unittest.TestCase):
     def test_list_work_plans_filters_by_period(self) -> None:
         names = ["@Документ", "Название", "ПериодПлана", "Проект.ПланДатаНач", "Проект.ПланДатаКнц", "Проект.ОбъектПланирования", "РП.ПроцентВыполнения"]
         rows = [
-            [500, "Команда", "декабрь 2026", "2026-12-01", "2026-12-31", 900, {"Выполнено": 5}],
-            [501, "Команда", "январь 2027", "2027-01-01", "2027-01-31", 900, None],
+            [500, "Списки", "декабрь 2026", "2026-12-01", "2026-12-31", 977, {"Выполнено": 5}],
+            [501, "Списки", "январь 2027", "2027-01-01", "2027-01-31", 977, None],
         ]
         client, transport = client_with([envelope(plan_recordset(names, rows))])
-        result = client.list_work_plans(900, "2026-12-01", "2026-12-31")
+        result = client.list_work_plans(977, "2026-12-01", "2026-12-31")
         self.assertEqual([p["id"] for p in result["plans"]], [500])
-        self.assertEqual(result["plans"][0]["name"], "декабрь 2026, Команда")
+        self.assertEqual(result["plans"][0]["name"], "декабрь 2026, Списки")
         self.assertEqual(result["plans"][0]["percent_done"], 5)
         flt = transport.calls[0]["body"]["params"]["Фильтр"]
         values = dict(zip([col["n"] for col in flt["s"]], flt["d"]))
-        self.assertEqual((values["МастерФильтр"], values["ФильтрДатаС"], values["ФильтрДатаП"]), (900, "2026-12-01", "2026-12-31"))
+        self.assertEqual((values["МастерФильтр"], values["ФильтрДатаС"], values["ФильтрДатаП"]), (977, "2026-12-01", "2026-12-31"))
 
     def test_bad_ids_do_not_call_saby(self) -> None:
         client, transport = client_with([])
@@ -1822,7 +1827,7 @@ class WorkPlanTests(unittest.TestCase):
             lambda: client.get_work_plan(0),
             lambda: client.get_project(True),
             lambda: client.list_employee_projects(-5),
-            lambda: client.list_work_plans(900, "2026-12-31", "2026-12-01"),
+            lambda: client.list_work_plans(977, "2026-12-31", "2026-12-01"),
             lambda: client.work_calendar("2026-12-01", "2026-12-31", calendar="bad"),
         ):
             with self.assertRaises(ValueError):
@@ -1835,34 +1840,34 @@ class ProjectTests(unittest.TestCase):
         names = ["@Документ", "Название", "СостояниеПроекта", "Срок", "Роль", "СуммПланДни", "Ресурсы", "Фамилия", "Имя"]
         rows = [
             [1, "Старый", 7, "2024-01-01", None, None, 1.0, "Петров", "Пётр"],
-            [2, "Поздний", 10, "2027-02-06", "Руководитель", "67.5", 89.9, "Кузнецов", "Кирилл"],
-            [3, "Ранний", 10, "2026-12-13", None, "3", 1.8, "Кузнецов", "Кирилл"],
+            [2, "Поздний", 10, "2027-02-06", "Руководитель", "67.5", 89.9, "Иванов", "Иван"],
+            [3, "Ранний", 10, "2026-12-13", None, "3", 1.8, "Иванов", "Иван"],
         ]
         client, transport = client_with([envelope(plan_recordset(names, rows))])
-        result = client.list_employee_projects(1000001)
+        result = client.list_employee_projects(12345)
         self.assertEqual([p["id"] for p in result["projects"]], [3, 2])
         self.assertEqual(result["projects"][1]["person_planned_days"], 67.5)
-        self.assertEqual(result["projects"][0]["owner"], "Кузнецов Кирилл")
+        self.assertEqual(result["projects"][0]["owner"], "Иванов Иван")
         flt = transport.calls[0]["body"]["params"]["Фильтр"]
-        self.assertEqual(dict(zip([c["n"] for c in flt["s"]], flt["d"]))["Лицо"], 1000001)
+        self.assertEqual(dict(zip([c["n"] for c in flt["s"]], flt["d"]))["Лицо"], 12345)
         client, _ = client_with([envelope(plan_recordset(names, rows))])
-        self.assertEqual(client.list_employee_projects(1000001, active_only=False)["count"], 3)
+        self.assertEqual(client.list_employee_projects(12345, active_only=False)["count"], 3)
 
     def test_project_reads_participants_stages_and_active_tasks(self) -> None:
-        participants = plan_recordset(["Лицо", "Название", "Метка", "Лицо.Подразделение"], [[1000001, "Кузнецов Кирилл", "Руководитель проекта", "Отдел разработки"]])
+        participants = plan_recordset(["Лицо", "Название", "Метка", "Лицо.Подразделение"], [[12345, "Иванов Иван", "Руководитель проекта", "Отдел разработки"]])
         stages = plan_recordset(
             ["Ид", "ДокументРасширение.Название", "Проект.ПланДатаКнц", "СуммПланДни", "СуммФактДни", "РП.ПоляДляРендера", "stage_errors"],
             [["10", "Разработка ТЗ", "2026-05-29", "5", "7.1", {"Срок": {"Просрочено": True, "ПросроченоДней": 193}}, [{"error_description": "Этап просрочен"}]]],
         )
-        tasks = plan_recordset(["@Документ", "Исполнитель.Название", "ДокументРасширение.Срок", "Веха.Название"], [[1, "Смирнова Анна", "2026-12-10 23:59:00+03", None], [2, "Смирнова Анна", None, None]])
+        tasks = plan_recordset(["@Документ", "Исполнитель.Название", "ДокументРасширение.Срок", "Веха.Название"], [[1, "Сигалевская Анна", "2026-12-10 23:59:00+03", None], [2, "Сигалевская Анна", None, None]])
         client, transport = client_with([envelope(participants), envelope(stages), envelope(tasks)])
-        result = client.get_project(2000002)
+        result = client.get_project(500000001)
         self.assertEqual([c["body"]["method"] for c in transport.calls], ["Проект.ParticipantList", "Проект.StageTaskList", "Проект.СписокАктивныхЗадач"])
         self.assertEqual(result["participants"][0]["role"], "Руководитель проекта")
         self.assertEqual(result["stages"][0]["overdue_days"], 193)
         self.assertEqual(result["stages"][0]["planned_days"], 5.0)
         self.assertEqual(result["active_tasks"][0]["deadline"], "2026-12-10")
-        self.assertEqual(result["active_tasks_by_executor"], {"Смирнова Анна": 2})
+        self.assertEqual(result["active_tasks_by_executor"], {"Сигалевская Анна": 2})
 
     def test_work_calendar_uses_business_calendar_service(self) -> None:
         cal = {"f": 0, "d": [["2026-12-31", 1, ""], ["2026-12-30", 0, None]], "s": [{"n": "Дата", "t": "Дата"}, {"n": "Тип", "t": "Число целое"}, {"n": "Название", "t": "Строка"}], "_type": "recordset"}
@@ -1877,7 +1882,7 @@ class ProjectTests(unittest.TestCase):
             self.assertNotRegex(method, r"(Записать|Создать|Удалить|Изменить|Save|Create|Delete|Update|Set)")
 
 
-THEME = "00000000-0000-4000-8000-00000000a003"
+THEME = "01a00000-0000-7000-8000-000000000005"
 MESSAGE_COLUMNS = ["id", "cursor", "datetime", "files", "text", "recipientNames", "personName", "readIsMy", "isOutgoing", "replyMessageId"]
 FILE_SCHEMA = [{"n": "attachId", "t": "Строка"}, {"n": "fileName", "t": "Строка"}, {"n": "size", "t": "Число целое"}, {"n": "Deleted", "t": "Логическое"}]
 
@@ -1890,7 +1895,7 @@ def message_row(n: int, *, minute: int, text: Any = None, outgoing: bool = False
         stamp,
         {"f": 1, "d": files or [], "s": FILE_SCHEMA, "_type": "recordset"},
         text,
-        ["Кузнецов Кирилл"],
+        ["Иванов Иван"],
         "Петров Пётр",
         True,
         outgoing,
@@ -1986,18 +1991,18 @@ class DialogMessagesTests(unittest.TestCase):
         self.assertEqual(transport.calls, [])
 
 
-MR_VERSION = "700000001"
-MR_TITLE = "Ошибка на стенде №1200001 от 2026-12-08 Иванова А.В."
-MR_DESC = "https://online.saby.ru/doc/00000000-0000-4000-8000-00000000a001?client=3"
+MR_VERSION = "500000009"
+MR_TITLE = "Ошибка на стенде №12085276 от 2026-12-08 Есина А.В."
+MR_DESC = "https://online.saby.ru/doc/01a00000-0000-7000-8000-000000000003?client=3"
 MR_MILESTONE = "27.1000 online/inside (27.1000 Platforma)"
-BRANCH = "26.6200/feature/kka/demo-view"
+BRANCH = "26.6200/feature/dev/eip-light"
 
 
 def attach_result(version: str = MR_VERSION) -> dict[str, Any]:
     return {
         "f": 0,
         "s": [{"n": "attachId", "t": "Строка"}, {"n": "redactionId", "t": "Строка"}, {"n": "fileName", "t": "Строка"}, {"n": "typeDoc", "t": "Строка"}, {"n": "Deleted", "t": "Логическое"}],
-        "d": [["700000002", version, "merge request.xml", "MergeRequest", False]],
+        "d": [["500000008", version, "merge request.xml", "MergeRequest", False]],
         "n": False,
         "_type": "recordset",
     }
@@ -2006,10 +2011,10 @@ def attach_result(version: str = MR_VERSION) -> dict[str, Any]:
 def mr_read_result(params: str = "") -> dict[str, Any]:
     state = {"f": 3, "d": [{"f": 4, "d": ["На выполнение"], "s": [{"n": "Название", "t": "Строка"}], "_type": "record"}], "s": [{"n": "АктивныйЭтап", "t": "Запись"}], "_type": "record"}
     doc = {"f": 1, "d": [True, {"f": 2, "d": [state], "s": [{"n": "Обработка", "t": "Запись"}], "_type": "record"}], "s": [{"n": "Черновик", "t": "Логическое"}, {"n": "Состояние", "t": "Запись"}], "_type": "record"}
-    mile = {"f": 5, "d": [[700000007, "27.1100 online/inside (27.1000 Platforma)", "2027-02-06"]], "s": [{"n": "ИдВехи", "t": "Число целое"}, {"n": "ДокументРасширение.Название", "t": "Строка"}, {"n": "ДокументРасширение.Срок", "t": "Дата"}], "_type": "recordset"}
+    mile = {"f": 5, "d": [[500000002, "27.1100 online/inside (27.1000 Platforma)", "2027-02-06"]], "s": [{"n": "ИдВехи", "t": "Число целое"}, {"n": "ДокументРасширение.Название", "t": "Строка"}, {"n": "ДокументРасширение.Срок", "t": "Дата"}], "_type": "recordset"}
     return {
         "f": 0,
-        "d": [700000003, "00000000-0000-4000-8000-00000000a002", params, doc, mile],
+        "d": [500000007, "01a00000-0000-7000-8000-000000000004", params, doc, mile],
         "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "ИдентификаторДокумента", "t": "UUID"}, {"n": "ДокументРасширение.Параметры", "t": "Строка"}, {"n": "РП.Документ", "t": "Запись"}, {"n": "РП.ВехаДокумента", "t": "Выборка"}],
         "_type": "record",
     }
@@ -2029,14 +2034,14 @@ class MergeRequestTests(unittest.TestCase):
 
     def test_preview_reads_and_checks_branch_without_writes(self) -> None:
         client, transport = client_with(mr_read_script() + [envelope(3663)])
-        result = client.preview_merge_request(mr_document_id=700000003, branch=BRANCH)
+        result = client.preview_merge_request(mr_document_id=500000007, branch=BRANCH)
         self.assertEqual(
             self.methods(transport),
             ["СлужЗап.AttachList", "MergeRequest.ReadByExternalDocVersion", "MergeRequest.GetDescriptionByVersion", "MergeRequest.ChangeMileNameByVerId", "MergeRequest.CheckBranches"],
         )
         for method in self.methods(transport):
             self.assertNotIn(method, server.WRITE_METHODS)
-        self.assertEqual(transport.calls[0]["body"]["params"]["Фильтр"]["d"], ["700000003", None])
+        self.assertEqual(transport.calls[0]["body"]["params"]["Фильтр"]["d"], ["500000007", None])
         self.assertEqual(transport.calls[1]["body"]["params"], {"ВерсияДокумента": MR_VERSION})
         self.assertEqual(transport.calls[3]["body"]["params"], {"ИмяХранилища": "saby/wasaby-controls", "ВерсияДокумента": MR_VERSION})
         self.assertEqual(transport.calls[4]["url"], "https://online.saby.ru/automerge-facade/service/")
@@ -2052,8 +2057,8 @@ class MergeRequestTests(unittest.TestCase):
         self.assertEqual(result["writes_done"], [])
 
     def test_preview_reports_missing_branch(self) -> None:
-        client, _transport = client_with(mr_read_script() + [rpc_error("Не найдена ветка 27.1000/feature/kka/tests-right")])
-        result = client.preview_merge_request(mr_document_id=700000003, branch="27.1000/feature/kka/tests-right")
+        client, _transport = client_with(mr_read_script() + [rpc_error("Не найдена ветка 27.1000/feature/dev/tests-right")])
+        result = client.preview_merge_request(mr_document_id=500000007, branch="27.1000/feature/dev/tests-right")
         self.assertFalse(result["branch_check"]["ok"])
         self.assertIn("Не найдена ветка", result["branch_check"]["error"])
         self.assertFalse(result["ready_to_create"])
@@ -2061,7 +2066,7 @@ class MergeRequestTests(unittest.TestCase):
     def test_preview_shows_existing_merge_requests(self) -> None:
         params = '"FirstTerm"=>"2026-12-15", "MergeRequest1"=>"https://git/mr/2", "MergeRequest0"=>"https://git/mr/1"'
         client, _transport = client_with(mr_read_script(params))
-        result = client.preview_merge_request(mr_document_id=700000004)
+        result = client.preview_merge_request(mr_document_id=500000004)
         self.assertEqual(result["existing_merge_requests"], ["https://git/mr/1", "https://git/mr/2"])
         self.assertFalse(result["ready_to_create"])
 
@@ -2077,7 +2082,7 @@ class MergeRequestTests(unittest.TestCase):
     def test_create_requires_confirm(self) -> None:
         client, transport = client_with([])
         with self.assertRaises(ValueError):
-            client.create_merge_request(branch=BRANCH, task_id=700000005)
+            client.create_merge_request(branch=BRANCH, task_id=500000005)
         with self.assertRaises(ValueError):
             client.create_merge_request(branch=BRANCH, confirm=True)
         with self.assertRaises(ValueError):
@@ -2096,15 +2101,15 @@ class MergeRequestTests(unittest.TestCase):
             client.call_write("MergeRequest.CheckBranches", {})
 
     def test_create_from_task_follows_the_recorded_flow(self) -> None:
-        card = {"f": 0, "d": [700000005, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
-        created = {"f": 0, "d": [700000003, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
+        card = {"f": 0, "d": [500000005, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
+        created = {"f": 0, "d": [500000007, "2026-12-08"], "s": [{"n": "@Документ", "t": "Число целое"}, {"n": "Дата", "t": "Дата"}], "_type": "record"}
         urls = ["https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/1", "https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/2"]
         saved = '"MergeRequest0"=>"%s", "MergeRequest1"=>"%s"' % tuple(urls)
         check = [envelope(attach_result()), envelope(fed_result(urls))] + mr_read_script(saved)[1:]
         client, transport = client_with(
             [envelope(card), envelope(created)] + mr_read_script() + [envelope(3663), envelope(urls), envelope(urls)] + check
         )
-        result = client.create_merge_request(branch=BRANCH, task_id=700000005, confirm=True)
+        result = client.create_merge_request(branch=BRANCH, task_id=500000005, confirm=True)
         self.assertEqual(
             self.methods(transport),
             [
@@ -2126,19 +2131,19 @@ class MergeRequestTests(unittest.TestCase):
         )
         self.assertEqual(
             transport.calls[8]["body"]["params"],
-            {"Документ": 700000003, "Ссылки": urls, "ЧтоОбновлять": [], "ЧтоТестировать": None},
+            {"Документ": 500000007, "Ссылки": urls, "ЧтоОбновлять": [], "ЧтоТестировать": None},
         )
         self.assertEqual(transport.calls[8]["url"], "https://online.saby.ru/service/")
         self.assertTrue(result["links_saved"])
         self.assertIsNone(result["note"])
         self.assertEqual(result["links_check"]["parameter_links"], urls)
-        self.assertEqual(transport.calls[0]["body"]["params"], {"ИдО": "700000005", "ИмяМетода": "СлужЗап.Список", "ДопПоля": {"ИмяОбъекта": "СлужЗап"}})
+        self.assertEqual(transport.calls[0]["body"]["params"], {"ИдО": "500000005", "ИмяМетода": "СлужЗап.Список", "ДопПоля": {"ИмяОбъекта": "СлужЗап"}})
         linked = transport.calls[1]["body"]["params"]
         values = {col["n"]: value for col, value in zip(linked["Params"]["s"], linked["Params"]["d"])}
         self.assertEqual(values["ИдРегламентаСледствие"], "f3384eb8-bc07-11e4-8552-00505691577e")
         self.assertEqual(values["НазваниеРегламента"], "Merge request")
         self.assertEqual(linked["BaseDocument"], card)
-        self.assertEqual(transport.calls[2]["body"]["params"]["Фильтр"]["d"][0], "700000003")
+        self.assertEqual(transport.calls[2]["body"]["params"]["Фильтр"]["d"][0], "500000007")
         self.assertEqual(
             transport.calls[7]["body"]["params"],
             {"ИмяПроекта": "saby/wasaby-controls", "ИмяВетки": BRANCH, "Заголовок": MR_TITLE, "Описание": MR_DESC, "ИмяВехи": MR_MILESTONE},
@@ -2154,7 +2159,7 @@ class MergeRequestTests(unittest.TestCase):
 
     def test_create_stops_before_create_requests_when_branch_is_missing(self) -> None:
         client, transport = client_with(mr_read_script() + [rpc_error("Не найдена ветка x/y")])
-        result = client.create_merge_request(branch="x/y", mr_document_id=700000003, confirm=True)
+        result = client.create_merge_request(branch="x/y", mr_document_id=500000007, confirm=True)
         self.assertFalse(result["created"])
         self.assertIn("Не найдена ветка", result["reason"])
         self.assertNotIn("MergeRequest.CreateRequests", self.methods(transport))
@@ -2162,17 +2167,17 @@ class MergeRequestTests(unittest.TestCase):
 
     def test_create_refuses_document_with_merge_requests_and_wrong_milestone(self) -> None:
         client, transport = client_with(mr_read_script('"MergeRequest0"=>"https://git/mr/1"'))
-        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000004, confirm=True)
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=500000004, confirm=True)
         self.assertFalse(result["created"])
         self.assertNotIn("MergeRequest.CheckBranches", self.methods(transport))
         client, transport = client_with(mr_read_script())
-        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000003, expected_milestone="27.2000 x", confirm=True)
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=500000007, expected_milestone="27.2000 x", confirm=True)
         self.assertFalse(result["created"])
         self.assertIn("27.2000 x", result["reason"])
 
 
-TASK_DOC = 700000006
-MILESTONE_NEW = 700000007
+TASK_DOC = 500000003
+MILESTONE_NEW = 500000002
 MILESTONE_NEW_NAME = "27.1100 online/inside (27.1000 Platforma)"
 
 
@@ -2339,9 +2344,10 @@ def fed_result(links: list[str] | None = None, *, with_git: bool = True) -> dict
     return {"f": 0, "d": [model, ""], "s": [{"n": "Модель", "t": "Выборка"}, {"n": "Настройки", "t": "Строка"}], "_type": "record"}
 
 
-MR_DOC = 700000007
+MR_DOC = 500000006
 LINK_OLD = "https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/500001"
 NEW_LINKS = [f"https://git.sbis.ru/saby/wasaby-controls/-/merge_requests/50001{i}" for i in range(3)]
+RECORDING = Path("/workspace/saby-mrlinks")
 
 
 def hstore(links: list[str]) -> str:
@@ -2382,6 +2388,16 @@ class MergeRequestLinksTests(unittest.TestCase):
         self.assertEqual(server.fed_git_links(fed_result()), ([], True))
         self.assertEqual(server.fed_git_links(fed_result(NEW_LINKS)), (NEW_LINKS, True))
         self.assertEqual(server.fed_git_links(fed_result(with_git=False)), ([], False))
+
+    @unittest.skipUnless((RECORDING / "resp291.json").exists(), "web UI recording not on this machine")
+    def test_fed_git_links_on_the_recording(self) -> None:
+        read = json.loads((RECORDING / "resp291.json").read_text(encoding="utf-8"))["result"]
+        self.assertEqual(server.fed_git_links(read), ([], True))
+        saved = json.loads((RECORDING / "body306.json").read_text(encoding="utf-8"))["params"]["Данные"]
+        wrapped = {"d": [saved], "s": [{"n": "Модель", "t": "Выборка"}], "_type": "record"}
+        links, found = server.fed_git_links(wrapped)
+        self.assertTrue(found)
+        self.assertEqual([x.rsplit("/", 1)[1] for x in links], ["522249", "522250", "522251", "522252", "522253"])
 
     def test_preview_plans_without_writing_and_keeps_stored_links(self) -> None:
         client, transport = client_with(self.preview_script([LINK_OLD], [LINK_OLD]))
@@ -2468,7 +2484,7 @@ class MergeRequestLinksTests(unittest.TestCase):
     def test_create_links_failure_does_not_hide_the_created_requests(self) -> None:
         urls = NEW_LINKS[:2]
         client, _transport = client_with(mr_read_script() + [envelope(3663), envelope(urls), rpc_error("Нет прав")])
-        result = client.create_merge_request(branch=BRANCH, mr_document_id=700000003, confirm=True)
+        result = client.create_merge_request(branch=BRANCH, mr_document_id=500000007, confirm=True)
         self.assertTrue(result["created"])
         self.assertEqual(result["merge_requests"], urls)
         self.assertFalse(result["links_saved"])
@@ -2477,8 +2493,8 @@ class MergeRequestLinksTests(unittest.TestCase):
         self.assertFalse(client._write_scope)
 
 
-TASK_URL = "https://online.saby.ru/opendoc.html?guid=01a0c0de-0000-7000-8000-000000000001&client=3"
-TASK_GUID = "01a0c0de-0000-7000-8000-000000000001"
+TASK_URL = "https://online.saby.ru/opendoc.html?guid=01a1e822-0000-7000-8000-000000000001&client=3"
+TASK_GUID = "01a1e822-0000-7000-8000-000000000001"
 
 
 class MergeRequestDocumentTests(unittest.TestCase):
@@ -2510,7 +2526,7 @@ class MergeRequestDocumentTests(unittest.TestCase):
         self.assertIn("no milestone", result["reason"])
 
     def test_confirm_sends_one_create_request(self) -> None:
-        doc = "https://online.saby.ru/opendoc.html?guid=01a0c0de-0000-7000-8000-000000000002&client=3"
+        doc = "https://online.saby.ru/opendoc.html?guid=01a25700-0000-7000-8000-000000000002&client=3"
         client, transport = client_with([envelope(milestone_recordset(OLD_MILESTONES)), envelope(3663), envelope(doc)])
         result = client.create_merge_request_document(
             task_url=f"https://online.saby.ru/doc/{TASK_GUID}?client=3", task_id=TASK_DOC, branch=BRANCH, what_to_test="Демо", draft=True, confirm=True
@@ -2554,6 +2570,249 @@ class MergeRequestDocumentTests(unittest.TestCase):
         for name in ("save_merge_request_links", "create_merge_request_document"):
             self.assertFalse(tools[name].annotations.read_only_hint)
             self.assertIn("confirm", tools[name].parameters["properties"])
+
+ERR_ID = "11111111-0000-0000-0000-000000000001"
+STAND_ID = "11111111-0000-0000-0000-000000000002"
+
+
+def done_counters(rows: list[list[Any]]) -> dict[str, Any]:
+    names = ["name", "counter", "regulation", "date", "Название", "Идентификатор"]
+    return {"f": 0, "d": [[r[0], r[1], r[2], "2026-12-01 00:00:00+03", r[0], r[2]] for r in rows], "s": [{"n": c, "t": "Строка"} for c in names], "_type": "recordset", "n": False}
+
+
+def done_rows(rows: list[list[Any]], more: Any = False) -> dict[str, Any]:
+    names = ["Событие", "@Документ", "Номер", "Конец", "Событие.Срок", "Событие.Конец_pos_nav", "Событие.Срок_pos_nav", "Лицо.Название", "ИдентификаторДокумента", "РП.ПоляДляРендера"]
+    return {"f": 0, "d": rows, "s": [{"n": c, "t": "Строка"} for c in names], "_type": "recordset", "n": more}
+
+
+def done_row(event: int, doc: int, end: str, title: str = "Падает список") -> list[Any]:
+    return [event, doc, f"N{doc}", end + "+03", None, end + ".5+03", None, "Иванов Иван", f"guid-{doc}", {"Description": title, "НазваниеРегламента": "Ошибка"}]
+
+
+def inner_rows(docs: list[int], more: bool) -> dict[str, Any]:
+    names = ["@Документ", "Номер", "Дата", "ЛицоСоздал.Название", "Сотрудник.Название", "Удален", "РП.ПоляДляРендера"]
+    data = [[d, f"N{d}", "2026-03-01 10:00:00+03", "Иванов Иван", "Петров Пётр", None, {"Description": f"Ошибка {d}\nдалее", "НазваниеРегламента": "Ошибка"}] for d in docs]
+    return {"f": 0, "d": data, "s": [{"n": c, "t": "Строка"} for c in names], "_type": "recordset", "n": more}
+
+
+def nav_values(params: dict[str, Any]) -> dict[str, Any]:
+    nav = params["Навигация"]
+    return dict(zip([c["n"] for c in nav["s"]], nav["d"]))
+
+
+class FakeReportSaby:
+    """Answers the three methods of the report; the task list holds `tasks` rows per regulation id."""
+
+    def __init__(
+        self,
+        tasks: dict[str, int],
+        counters: list[list[Any]],
+        person: Any = 12345,
+        deleted: dict[str, int] | None = None,
+        deleted_events: int = 0,
+    ) -> None:
+        self.tasks = tasks
+        self.counters = counters
+        self.person = person
+        self.deleted = deleted or {}
+        self.deleted_events = deleted_events
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, url: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, Any]:
+        self.calls.append({"url": url, "body": body})
+        method, params = body["method"], body["params"]
+        if method == "СтатистикаЭДО.КоличествоЗавершенныхСобытийПоРегламентам":
+            return envelope(done_counters(self.counters))
+        if method == "Задача.Список":
+            flt = dict(zip([c["n"] for c in params["Фильтр"]["s"]], params["Фильтр"]["d"]))
+            if "СписокИдО" in flt:
+                rows = [done_row(900 + i, int(flt["СписокИдО"][0]), "2026-03-01 10:00:00") for i in range(self.deleted_events)]
+                return envelope(done_rows(rows))
+            result = done_rows([[1, 10, "N10", "2026-03-01 10:00:00+03", None, None, None, "Иванов", "g10", None]])
+            result["s"].append({"n": "Исполнитель", "t": "Число целое"})
+            result["d"][0].append(self.person)
+            return envelope(result)
+        if method == "СлужЗап.СписокВнутренних":
+            flt = dict(zip([c["n"] for c in params["Фильтр"]["s"]], params["Фильтр"]["d"]))
+            deleted = flt.get("ФильтрУдаленные") is True
+            total = (self.deleted if deleted else self.tasks).get(flt["ИдРегламента"][0], 0)
+            nav = nav_values(params)
+            size, page = nav["РазмерСтраницы"], nav["Страница"]
+            first = page * size
+            docs = list(range(5000 if deleted else 1000, (5000 if deleted else 1000) + total))[first : first + size]
+            return envelope(inner_rows(docs, first + size < total))
+        raise AssertionError(f"unexpected call to {method}")
+
+
+def report_client(
+    tasks: dict[str, int],
+    counters: list[list[Any]] | None = None,
+    person: Any = 12345,
+    deleted: dict[str, int] | None = None,
+    deleted_events: int = 0,
+) -> tuple[SabyClient, FakeReportSaby]:
+    fake = FakeReportSaby(
+        tasks, counters if counters is not None else TaskReportTests.COUNTERS, person, deleted, deleted_events
+    )
+    client = SabyClient(config(), fake)
+    client.session_id = "sid-existing"
+    return client, fake
+
+
+class TaskReportTests(unittest.TestCase):
+    COUNTERS = [["Все", 500, "overall"], ["Merge request", 300, "mr-id"], ["Ошибка на стенде", 150, STAND_ID], ["Ошибка", 90, ERR_ID], ["Отпуск", 0, "vac-id"]]
+
+    def inner_calls(self, fake: FakeReportSaby) -> list[dict[str, Any]]:
+        return [c for c in fake.calls if c["body"]["method"] == "СлужЗап.СписокВнутренних"]
+
+    def test_tasks_are_counted_not_events(self) -> None:
+        client, fake = report_client({ERR_ID: 50, STAND_ID: 7})
+        result = client.task_report(year=2026, regulations=["Ошибка", "ошибка на стенде"])
+        by_name = {r["name"]: r for r in result["regulations"]}
+        self.assertEqual((by_name["Ошибка"]["tasks"], by_name["Ошибка"]["events"]), (50, 90))
+        self.assertEqual((by_name["Ошибка на стенде"]["tasks"], by_name["Ошибка на стенде"]["events"]), (7, 150))
+        self.assertEqual(result["total_tasks"], 57)
+        self.assertEqual(result["total_events"], 240)
+        self.assertEqual(result["all_regulations_events"], 500)
+        self.assertEqual(result["unit"], "tasks (unique documents)")
+        self.assertNotIn("items", result)
+
+    def test_count_does_not_read_the_list(self) -> None:
+        client, fake = report_client({ERR_ID: 1175})
+        result = client.task_report(year=2026, regulations=["Ошибка"])
+        self.assertEqual(result["total_tasks"], 1175)
+        inner = self.inner_calls(fake)
+        self.assertLessEqual(len(inner), 25)
+        self.assertTrue(all(nav_values(c["body"]["params"])["РазмерСтраницы"] == 1 for c in inner))
+
+    def test_probe_counts_for_small_and_boundary_sizes(self) -> None:
+        for total in (0, 1, 2, 3, 4, 5, 8, 9, 64, 65, 1000):
+            counters = [["Все", 500, "overall"], ["Ошибка", 90, ERR_ID]]
+            client, _ = report_client({ERR_ID: total}, counters)
+            self.assertEqual(client.task_report(year=2026, regulations=["Ошибка"])["total_tasks"], total, total)
+
+    def test_zero_events_skip_the_list(self) -> None:
+        counters = [["Все", 5, "overall"], ["Ошибка", 0, ERR_ID]]
+        client, fake = report_client({ERR_ID: 0}, counters)
+        result = client.task_report(year=2026, regulations=["Ошибка"])
+        self.assertEqual(result["total_tasks"], 0)
+        self.assertEqual([c["body"]["method"] for c in fake.calls], ["СтатистикаЭДО.КоличествоЗавершенныхСобытийПоРегламентам"])
+
+    def test_filter_structure(self) -> None:
+        client, fake = report_client({ERR_ID: 3})
+        client.task_report(date_from="2026-01-01", date_to="2026-12-31", regulations=[ERR_ID])
+        call = self.inner_calls(fake)[0]
+        self.assertTrue(call["url"].endswith("/service/"))
+        self.assertEqual(call["body"]["protocol"], 7)
+        flt = call["body"]["params"]["Фильтр"]
+        values = dict(zip([c["n"] for c in flt["s"]], flt["d"]))
+        types = {c["n"]: c["t"] for c in flt["s"]}
+        self.assertEqual(values["ИдРегламента"], [ERR_ID])
+        self.assertEqual(values["ФильтрИсполнительСобытия"], ["12345"])
+        self.assertEqual(types["ИдРегламента"], {"n": "Массив", "t": "Строка"})
+        self.assertEqual(types["ФильтрИсполнительСобытия"], {"n": "Массив", "t": "Строка"})
+        self.assertIs(values["ФильтрСтатистика"], True)
+        self.assertEqual((values["ФильтрДатаС"], values["ФильтрДатаП"]), ("2026-01-01", "2026-12-31"))
+        self.assertNotIn("ФильтрПоКраткомуСостоянию", values)
+        self.assertNotIn("iterative_list", values)
+        self.assertIs(values["ФильтрУдаленные"], False)
+
+    def test_deleted_tasks_are_left_out_of_tasks_and_events(self) -> None:
+        client, fake = report_client({ERR_ID: 50}, deleted={ERR_ID: 3}, deleted_events=2)
+        result = client.task_report(year=2026, regulations=["Ошибка"])
+        row = result["regulations"][0]
+        self.assertEqual((row["tasks"], row["deleted_tasks"]), (50, 3))
+        self.assertEqual((row["events"], row["deleted_events"]), (90 - 2, 2))
+        self.assertEqual((result["total_tasks"], result["total_deleted_tasks"], result["total_events"]), (50, 3, 88))
+        flags = [
+            dict(zip([c["n"] for c in c_["body"]["params"]["Фильтр"]["s"]], c_["body"]["params"]["Фильтр"]["d"]))["ФильтрУдаленные"]
+            for c_ in self.inner_calls(fake)
+        ]
+        self.assertIn(True, flags)
+        live = [f for f in flags if f is False]
+        self.assertGreaterEqual(len(live), 1)
+        events_call = [c_ for c_ in fake.calls if c_["body"]["method"] == "Задача.Список" and "СписокИдО" in c_["body"]["params"]["Фильтр"]["s"][-1]["n"]]
+        self.assertEqual(len(events_call), 1)
+        ids = events_call[0]["body"]["params"]["Фильтр"]["d"][-1]
+        self.assertEqual(ids, ["5000", "5001", "5002"])
+
+    def test_no_deleted_tasks_means_no_events_lookup(self) -> None:
+        client, fake = report_client({ERR_ID: 5})
+        result = client.task_report(year=2026, regulations=["Ошибка"])
+        self.assertEqual((result["total_deleted_tasks"], result["regulations"][0]["deleted_events"]), (0, 0))
+        self.assertEqual(result["total_events"], 90)
+        lists = [c_ for c_ in fake.calls if c_["body"]["method"] == "Задача.Список"]
+        self.assertEqual(len(lists), 1)
+
+    def test_employee_report_counts_tasks_only(self) -> None:
+        client, fake = report_client({ERR_ID: 7, STAND_ID: 2}, deleted={ERR_ID: 1})
+        result = client.task_report(year=2026, regulations=["Ошибка", "Ошибка на стенде"], employee_id=555)
+        self.assertEqual(result["scope"], "employee")
+        self.assertEqual((result["total_tasks"], result["total_deleted_tasks"]), (9, 1))
+        self.assertIsNone(result["total_events"])
+        self.assertTrue(all(r["events"] is None and r["deleted_events"] is None for r in result["regulations"]))
+        self.assertEqual([c_ for c_ in fake.calls if c_["body"]["method"] == "Задача.Список"], [])
+        for call in self.inner_calls(fake):
+            self.assertIn(["555"], call["body"]["params"]["Фильтр"]["d"])
+
+    def test_bad_employee_id_makes_no_call(self) -> None:
+        client, fake = report_client({ERR_ID: 5})
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                client.task_report(year=2026, regulations=["Ошибка"], employee_id=bad)
+        self.assertEqual(fake.calls, [])
+
+    def test_person_id_comes_from_the_done_list(self) -> None:
+        client, fake = report_client({ERR_ID: 2, STAND_ID: 2}, person=777)
+        client.task_report(year=2026, regulations=["Ошибка", "Ошибка на стенде"])
+        lookups = [c for c in fake.calls if c["body"]["method"] == "Задача.Список"]
+        self.assertEqual(len(lookups), 1)
+        flt = self.inner_calls(fake)[0]["body"]["params"]["Фильтр"]
+        self.assertIn(["777"], flt["d"])
+
+    def test_missing_person_is_an_error(self) -> None:
+        client, _ = report_client({ERR_ID: 2}, person=None)
+        with self.assertRaises(SabyApiError):
+            client.task_report(year=2026, regulations=["Ошибка"])
+
+    def test_unknown_regulation_is_reported(self) -> None:
+        client, _ = report_client({ERR_ID: 2})
+        result = client.task_report(year=2026, regulations=[ERR_ID, "Нет такого"])
+        self.assertEqual(result["not_found"], ["Нет такого"])
+        self.assertEqual(result["total_tasks"], 2)
+
+    def test_items_match_the_count(self) -> None:
+        client, fake = report_client({ERR_ID: 5})
+        result = client.task_report(year=2026, regulations=["Ошибка"], include_items=True)
+        self.assertEqual(result["items_count"], 5)
+        self.assertFalse(result["items_truncated"])
+        self.assertTrue(result["regulations"][0]["items_match_count"])
+        self.assertEqual(result["items"][0]["document_id"], 1000)
+        self.assertEqual(result["items"][0]["title"], "Ошибка 1000")
+        self.assertEqual(result["items"][0]["author"], "Иванов Иван")
+
+    def test_items_are_capped(self) -> None:
+        client, _ = report_client({ERR_ID: 5})
+        result = client.task_report(year=2026, regulations=["Ошибка"], include_items=True, max_items=2)
+        self.assertEqual(len(result["items"]), 2)
+        self.assertTrue(result["items_truncated"])
+        self.assertIsNone(result["regulations"][0]["items_match_count"])
+        self.assertEqual(result["total_tasks"], 5)
+
+    def test_bad_arguments_make_no_call(self) -> None:
+        client, fake = report_client({ERR_ID: 5})
+        for call in (
+            lambda: client.task_report(report="nope", year=2026, regulations=["Ошибка"]),
+            lambda: client.task_report(regulations=["Ошибка"]),
+            lambda: client.task_report(year=2026),
+            lambda: client.task_report(year=2026, date_from="2026-01-01", regulations=["Ошибка"]),
+            lambda: client.task_report(date_from="2026-12-31", date_to="2026-01-01", regulations=["Ошибка"]),
+            lambda: client.task_report(year=2026, regulations=[]),
+            lambda: client.task_report(year=2026, regulations=["Ошибка"], include_items=True, max_items=0),
+        ):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

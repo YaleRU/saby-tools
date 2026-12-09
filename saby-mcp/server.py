@@ -76,8 +76,12 @@ DIALOG_LIST_METHOD = "MessageDialogs.List"
 CALENDAR_LIST_METHOD = "EventAggregator.EventListDayDynamic"
 # Internal methods of the Saby web UI. They are read-only list calls with protocol 7.
 # Tasks, milestones and the calendar are on /service/, dialogs are on /msg/service/.
+# Counter of the «Задачи/Выполненные» master: completed events of the current user per regulation.
+DONE_COUNT_METHOD = "СтатистикаЭДО.КоличествоЗавершенныхСобытийПоРегламентам"
+# Document-level task list of the web UI (one row per task). Used by reports to count distinct tasks.
+INNER_LIST_METHOD = "СлужЗап.СписокВнутренних"
 INTERNAL_METHODS = frozenset(
-    {TASK_LIST_METHOD, MILESTONE_LIST_METHOD, DIALOG_LIST_METHOD, CALENDAR_LIST_METHOD}
+    {TASK_LIST_METHOD, MILESTONE_LIST_METHOD, DIALOG_LIST_METHOD, CALENDAR_LIST_METHOD, DONE_COUNT_METHOD, INNER_LIST_METHOD}
 )
 INTERNAL_PROTOCOL = 7
 # The web UI fills «ВехаДокумента» only for pages up to a few hundred rows, so pages stay at 100.
@@ -215,6 +219,8 @@ READ_ONLY_METHODS = frozenset(
         "СБИС.ПрочитатьДокумент",
         "СБИС.СписокИзменений",
         TASK_LIST_METHOD,
+        DONE_COUNT_METHOD,
+        INNER_LIST_METHOD,
         MILESTONE_LIST_METHOD,
         DIALOG_LIST_METHOD,
         CALENDAR_LIST_METHOD,
@@ -294,6 +300,40 @@ MR_CAVEAT = (
     "поэтому пустой список не гарантирует, что MR по документу нет — проверьте карточку документа. "
     "Ссылки на MR сервер записывает в документ методом MergeRequest.RefreshMRTemplate (так делает сам Saby в "
     "MergeRequest.CreateRequest, который вызывает dev-tools), а проверяет по строкам GIT формы (ФЭД.Получить)."
+)
+
+# ---- reports ----
+
+DONE_REPORT = "done_by_regulation"
+REPORT_KINDS = {
+    DONE_REPORT: (
+        "Задачи (уникальные документы), в которых вы выполнили этап (раздел «Задачи/Выполненные»), по регламентам "
+        "за период. Число задач считается без выгрузки списка; число этапов (переходов) даёт счётчик раздела."
+    ),
+}
+DONE_PAGE_SIZE = 100
+MAX_REPORT_ITEMS = 5000
+MAX_REPORT_DAYS = 3700
+MAX_COUNT_PROBES = 40
+# Deleted tasks are read (ids only matter) to take their events out of the events counter.
+MAX_DELETED_READ = 500
+DELETED_EVENTS_CHUNK = 25
+DONE_REPORT_CAVEAT = (
+    "tasks — число разных задач (документов), у которых в периоде есть завершённое вами событие (Событие.Конец в "
+    "периоде, исполнитель — вы). Его даёт документный список «СлужЗап.СписокВнутренних» (ФильтрСтатистика, "
+    "ФильтрИсполнительСобытия, ИдРегламента, ФильтрДатаС/П): одна строка на задачу. Готового итога в ответе нет "
+    "(ни в навигации, ни в метаданных), поэтому число находится зондированием страниц по одной строке: ответ «есть ли "
+    "ещё» (≈2·log2(N) вызовов, каждый возвращает одну строку), список не выгружается. Удалённые документы в tasks не "
+    "входят: список по умолчанию отдаёт только «Удален IS NOT TRUE» (ФильтрУдаленные=false задан явно); число удалённых "
+    "задач с вашим этапом в периоде — deleted_tasks (то же зондирование с ФильтрУдаленные=true). events — число этапов "
+    "(переходов), его даёт «СтатистикаЭДО.КоличествоЗавершенныхСобытийПоРегламентам» (счётчик мастера «Задачи/"
+    "Выполненные»); один этап одной задачи — один event, поэтому events ≥ tasks. Счётчик считает и этапы удалённых "
+    "документов, поэтому из events вычтены deleted_events — этапы удалённых задач, найденные в списке «Выполненные» "
+    "(Задача.Список, СписокИдО = id удалённых задач); эти этапы в списке есть не у каждой удалённой задачи, поэтому "
+    "deleted_events может быть меньше deleted_tasks. Период — даты Событие.Конец по часам Saby (Москва, UTC+3), обе "
+    "границы включительно. С employee_id считаются задачи сотрудника; счётчик этапов есть только для вошедшего "
+    "пользователя, поэтому events, deleted_events и total_events равны null. Методы внутренние, не входят в публичное "
+    "API Saby и могут измениться."
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -1434,6 +1474,152 @@ def last_comment_of(fields: Mapping[str, Any], author: str | None) -> dict[str, 
     }
 
 
+def report_window(year: int | None, date_from: str | None, date_to: str | None) -> tuple[date, date]:
+    """Report period: a calendar year, or date_from..date_to (YYYY-MM-DD, both inclusive)."""
+
+    if year is not None:
+        if isinstance(year, bool) or not isinstance(year, int) or not 2000 <= year <= 2100:
+            raise ValueError("year must be a calendar year such as 2026.")
+        if date_from or date_to:
+            raise ValueError("Pass either year or date_from/date_to, not both.")
+        return date(year, 1, 1), date(year, 12, 31)
+    if not date_from or not date_to:
+        raise ValueError("Pass year, or both date_from and date_to as YYYY-MM-DD.")
+    start = parse_iso_day(date_from, "date_from")
+    end = parse_iso_day(date_to, "date_to")
+    if end < start:
+        raise ValueError("date_to must not be before date_from.")
+    if (end - start).days > MAX_REPORT_DAYS:
+        raise ValueError("The report period is limited to about ten years.")
+    return start, end
+
+
+def check_regulations(value: Any) -> list[str] | None:
+    """Regulation names or ids to keep, or None for all regulations."""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not value or len(value) > 50:
+        raise ValueError("regulations must be a list of 1..50 regulation names or ids, or null for all.")
+    names = []
+    for item in value:
+        text = text_or_none(item) if isinstance(item, str) else None
+        if text is None:
+            raise ValueError("Each regulation must be a non-empty name or id.")
+        if text not in names:
+            names.append(text)
+    return names
+
+
+def done_count_params(start: date, end: date) -> dict[str, Any]:
+    """Parameters of the «Задачи/Выполненные» master counter as the page sends them."""
+
+    flt = [
+        (_field("Дата", "ФильтрДатаС"), start.isoformat()),
+        (_field("Дата", "ФильтрДатаП"), end.isoformat()),
+        (_field(_STR_ARRAY, "ФильтрПометкиИскл"), []),
+    ]
+    nav = page_navigation(0, 500)
+    nav["f"] = 1
+    return {
+        "ДопПоля": [],
+        "Фильтр": {"d": [v for _f, v in flt], "s": [f for f, _v in flt], "_type": "record", "f": 0},
+        "Сортировка": None,
+        "Навигация": nav,
+    }
+
+
+def done_counter_rows(result: Any) -> list[dict[str, Any]]:
+    rows, _more = decoded_rows(result)
+    out = []
+    for row in rows:
+        reg_id = text_or_none(row.get("regulation")) or text_or_none(row.get("Идентификатор"))
+        count = row.get("counter")
+        if not reg_id or isinstance(count, bool) or not isinstance(count, int):
+            continue
+        out.append({"id": reg_id, "name": text_or_none(row.get("name")) or text_or_none(row.get("Название")), "count": count})
+    return out
+
+
+def tasks_list_params(
+    regulation_id: str, person_id: int, start: date, end: date, *, page: int, size: int, deleted: bool = False
+) -> dict[str, Any]:
+    """«СлужЗап.СписокВнутренних»: tasks (one row each) where `person_id` completed an event in the period.
+
+    «ФильтрУдаленные» is explicit: false (the server default too) gives only live documents («Удален IS NOT TRUE»),
+    true gives only deleted ones.
+    """
+
+    flt = {
+        "ПростыеВД": True,
+        "РассчитатьФото": False,
+        "ВключитьСписокИсполнителей": False,
+        "ИдРегламента": [regulation_id],
+        "ФильтрИсполнительСобытия": [str(person_id)],
+        "ФильтрДатаС": start.isoformat(),
+        "ФильтрДатаП": end.isoformat(),
+        "ФильтрСтатистика": True,
+        "ФильтрДатаПериод": "Период",
+        "ФильтрУдаленные": deleted,
+    }
+    types = {"ИдРегламента": _STR_ARRAY, "ФильтрИсполнительСобытия": _STR_ARRAY}
+    return {
+        "Фильтр": saby_record(flt, types),
+        "Сортировка": None,
+        "Навигация": page_navigation(page, size),
+        "ДопПоля": [],
+    }
+
+
+def task_item_view(row: Mapping[str, Any], regulation: str | None) -> dict[str, Any] | None:
+    raw_id = row.get("@Документ")
+    if isinstance(raw_id, list) and raw_id:
+        raw_id = raw_id[0]
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0 or row.get("Удален") is True:
+        return None
+    fields = row.get("РП.ПоляДляРендера") if isinstance(row.get("РП.ПоляДляРендера"), dict) else {}
+    return {
+        "document_id": raw_id,
+        "number": text_or_none(row.get("Номер")),
+        "title": first_line(fields.get("Description")),
+        "regulation": text_or_none(fields.get("НазваниеРегламента")) or regulation,
+        "created": text_or_none(row.get("Дата")),
+        "author": text_or_none(row.get("ЛицоСоздал.Название")),
+        "responsible": text_or_none(row.get("Сотрудник.Название")),
+    }
+
+
+def done_events_of_docs_params(
+    regulation_id: str, start: date, end: date, doc_ids: list[int], *, limit: int, last: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """«Задача.Список» «Выполненные» (one row per event of the signed-in user) limited to the given documents."""
+
+    flt = {
+        "iterative_list": True,
+        "ТипСписка": "Выполненные",
+        "ФильтрДатаС": start.isoformat(),
+        "ФильтрДатаП": end.isoformat(),
+        "ФильтрПометкиИскл": [],
+        "ИдРегламента": [regulation_id],
+        "СписокИдО": [str(doc_id) for doc_id in doc_ids],
+    }
+    types = {"ФильтрПометкиИскл": _STR_ARRAY, "ИдРегламента": _STR_ARRAY, "СписокИдО": _STR_ARRAY}
+    position: Any = None
+    if last is not None:
+        position = {
+            "d": [last.get("Событие.Конец_pos_nav"), last.get("Событие.Срок_pos_nav"), last.get("Событие")],
+            "s": [_field("Дата и время", "Конец"), _field("Дата и время", "Событие.Срок"), _field("Число целое", "Событие")],
+            "_type": "record",
+            "f": 1,
+        }
+    nav = cursor_navigation(limit, position)
+    if position is not None:
+        nav["s"][3] = _field("Запись", "Position")
+    return {"Фильтр": saby_record(flt, types), "Сортировка": None, "Навигация": nav, "ДопПоля": []}
+
+
 def check_range(value: int, low: int, high: int, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < low or value > high:
         raise ValueError(f"{label} must be an integer from {low} to {high}.")
@@ -1904,7 +2090,7 @@ def linked_mr_params(base_document: Mapping[str, Any]) -> dict[str, Any]:
 def check_branch_name(branch: str) -> str:
     name = branch.strip() if isinstance(branch, str) else ""
     if not name or len(name) > 255 or any(ch.isspace() for ch in name) or ".." in name:
-        raise ValueError("branch must be a git branch name such as 27.1000/feature/kka/my-fix.")
+        raise ValueError("branch must be a git branch name such as 27.1000/feature/dev/my-fix.")
     return name
 
 
@@ -3471,6 +3657,272 @@ class SabyClient:
             "caveat": COMPLETED_CAVEAT,
         }
 
+    # ---- reports ----
+
+    def _my_person_id(self, regulation_id: str, start: date, end: date) -> int | None:
+        """Person id of the signed-in user: «Исполнитель» of one row of the user's own «Выполненные» list."""
+
+        cached = getattr(self, "_person_id_cache", None)
+        if cached:
+            return cached
+        flt = {
+            "iterative_list": True,
+            "ТипСписка": "Выполненные",
+            "ФильтрДатаС": start.isoformat(),
+            "ФильтрДатаП": end.isoformat(),
+            "ФильтрПометкиИскл": [],
+            "ИдРегламента": [regulation_id],
+        }
+        types = {"ФильтрПометкиИскл": _STR_ARRAY, "ИдРегламента": _STR_ARRAY}
+        params = {"Фильтр": saby_record(flt, types), "Сортировка": None, "Навигация": cursor_navigation(1), "ДопПоля": []}
+        rows, _more = decoded_rows(self.call(TASK_LIST_METHOD, params))
+        for row in rows:
+            person = row.get("Исполнитель")
+            if isinstance(person, int) and not isinstance(person, bool) and person > 0:
+                self._person_id_cache = person
+                return person
+        return None
+
+    def _tasks_probe(
+        self, regulation_id: str, person_id: int, start: date, end: date, page: int, deleted: bool = False
+    ) -> tuple[bool, bool]:
+        """One one-row page of the task list: (has a row, more rows follow)."""
+
+        result = self.call(
+            INNER_LIST_METHOD,
+            tasks_list_params(regulation_id, person_id, start, end, page=page, size=1, deleted=deleted),
+        )
+        rows, more = decoded_rows(result)
+        return bool(rows), has_more_rows(more)
+
+    def count_done_tasks(
+        self, regulation_id: str, person_id: int, start: date, end: date, deleted: bool = False
+    ) -> tuple[int, int]:
+        """Number of distinct tasks without reading the list: probe one-row pages by «more rows follow».
+
+        Returns (tasks, probes). Doubling finds an empty page, then bisection finds the last page.
+        `deleted` counts the deleted tasks instead of the live ones.
+        """
+
+        probes = 1
+        has_row, more = self._tasks_probe(regulation_id, person_id, start, end, 0, deleted)
+        if not has_row:
+            return 0, probes
+        if not more:
+            return 1, probes
+        low, high, page = 0, None, 1
+        while high is None:
+            if probes >= MAX_COUNT_PROBES:
+                raise SabyApiError("Could not bound the task count; the period is too large for page probing.")
+            probes += 1
+            has_row, more = self._tasks_probe(regulation_id, person_id, start, end, page, deleted)
+            if has_row and not more:
+                return page + 1, probes
+            if has_row:
+                low, page = page, page * 2
+            else:
+                high = page
+        while high - low > 1:
+            if probes >= MAX_COUNT_PROBES:
+                raise SabyApiError("Task count probing did not converge.")
+            probes += 1
+            mid = (low + high) // 2
+            has_row, more = self._tasks_probe(regulation_id, person_id, start, end, mid, deleted)
+            if has_row and not more:
+                return mid + 1, probes
+            if has_row:
+                low = mid
+            else:
+                high = mid
+        return low + 1, probes
+
+    def deleted_task_ids(
+        self, regulation_id: str, person_id: int, start: date, end: date
+    ) -> tuple[list[int], bool, int]:
+        """Deleted tasks with an event of `person_id` in the period: (ids, truncated at MAX_DELETED_READ, calls)."""
+
+        ids: list[int] = []
+        page = 0
+        while True:
+            rows, more = decoded_rows(
+                self.call(
+                    INNER_LIST_METHOD,
+                    tasks_list_params(regulation_id, person_id, start, end, page=page, size=DONE_PAGE_SIZE, deleted=True),
+                )
+            )
+            for row in rows:
+                raw_id = row.get("@Документ")
+                if isinstance(raw_id, list) and raw_id:
+                    raw_id = raw_id[0]
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 and raw_id not in ids:
+                    ids.append(raw_id)
+            page += 1
+            if not rows or not has_more_rows(more):
+                return ids, False, page
+            if len(ids) >= MAX_DELETED_READ:
+                return ids[:MAX_DELETED_READ], True, page
+
+    def count_events_of_docs(self, regulation_id: str, start: date, end: date, doc_ids: list[int]) -> tuple[int, int]:
+        """Events of the signed-in user in the period on the given documents: (events, calls).
+
+        Reads the «Выполненные» list narrowed by «СписокИдО», so only the few rows of those documents come back.
+        """
+
+        events: set[Any] = set()
+        calls = 0
+        for first in range(0, len(doc_ids), DELETED_EVENTS_CHUNK):
+            chunk = doc_ids[first : first + DELETED_EVENTS_CHUNK]
+            last: Mapping[str, Any] | None = None
+            for _page in range(MAX_COUNT_PROBES):
+                calls += 1
+                rows, more = decoded_rows(
+                    self.call(
+                        TASK_LIST_METHOD,
+                        done_events_of_docs_params(regulation_id, start, end, chunk, limit=DONE_PAGE_SIZE, last=last),
+                    )
+                )
+                for row in rows:
+                    events.add(row.get("Событие"))
+                if not rows or more is not True:
+                    break
+                last = rows[-1]
+        return len(events), calls
+
+    def task_report(
+        self,
+        report: str = DONE_REPORT,
+        year: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        regulations: list[str] | None = None,
+        include_items: bool = False,
+        max_items: int = 500,
+        employee_id: int | None = None,
+    ) -> dict[str, Any]:
+        """A report by kind. Kinds are in REPORT_KINDS; today only «done_by_regulation»."""
+
+        if report not in REPORT_KINDS:
+            raise ValueError(f"Unknown report {report!r}. Known reports: {', '.join(sorted(REPORT_KINDS))}.")
+        start, end = report_window(year, date_from, date_to)
+        wanted = check_regulations(regulations)
+        if wanted is None:
+            raise ValueError(
+                "Name the regulations (for example [\"Ошибка\", \"Ошибка на стенде\"]): unique tasks are counted per regulation."
+            )
+        if include_items:
+            check_range(max_items, 1, MAX_REPORT_ITEMS, "max_items")
+        if employee_id is not None:
+            _positive_id(employee_id, "employee_id")
+        counters = done_counter_rows(self.call(DONE_COUNT_METHOD, done_count_params(start, end)))
+        overall_events = next((row["count"] for row in counters if row["id"] == "overall"), None)
+        known = [row for row in counters if row["id"] != "overall"]
+        selected: list[dict[str, Any]] = []
+        missing: list[str] = []
+        for name in wanted:
+            key = name.casefold()
+            match = next((row for row in known if row["id"].casefold() == key), None) or next(
+                (row for row in known if (row["name"] or "").casefold() == key), None
+            )
+            if match is None:
+                missing.append(name)
+                selected.append({"id": None, "name": name, "events": 0, "tasks": 0, "deleted_tasks": 0, "deleted_events": 0})
+            elif not any(item["id"] == match["id"] for item in selected):
+                selected.append(
+                    {
+                        "id": match["id"],
+                        "name": match["name"],
+                        "events": match["count"],
+                        "tasks": 0,
+                        "deleted_tasks": 0,
+                        "deleted_events": 0,
+                    }
+                )
+        person_id: int | None = employee_id
+        probes = 0
+        extra_calls = 0
+        for row in selected:
+            if not row["id"] or (employee_id is None and row["events"] <= 0):
+                continue
+            if person_id is None:
+                person_id = self._my_person_id(row["id"], start, end)
+                probes += 1
+            if person_id is None:
+                raise SabyApiError("Could not determine the signed-in person from the «Выполненные» list.")
+            row["tasks"], used = self.count_done_tasks(row["id"], person_id, start, end)
+            probes += used
+            row["deleted_tasks"], used = self.count_done_tasks(row["id"], person_id, start, end, deleted=True)
+            probes += used
+            if row["deleted_tasks"] > 0 and employee_id is None:
+                deleted_ids, cut, used = self.deleted_task_ids(row["id"], person_id, start, end)
+                extra_calls += used
+                row["deleted_events"], used = self.count_events_of_docs(row["id"], start, end, deleted_ids)
+                extra_calls += used
+                row["events"] -= row["deleted_events"]
+                if cut:
+                    row["deleted_events_truncated"] = True
+        if employee_id is not None:
+            for row in selected:
+                row["events"] = row["deleted_events"] = None
+        result: dict[str, Any] = {
+            "report": report,
+            "period": {"from": start.isoformat(), "to": end.isoformat(), "clock": "UTC+3", "inclusive": True},
+            "unit": "tasks (unique documents)",
+            "regulations": selected,
+            "total_tasks": sum(row["tasks"] for row in selected),
+            "total_deleted_tasks": sum(row["deleted_tasks"] for row in selected),
+            "total_events": None if employee_id is not None else sum(row["events"] for row in selected),
+            "all_regulations_events": None if employee_id is not None else overall_events,
+            "scope": "employee" if employee_id is not None else "me",
+            "not_found": missing,
+            "api": {
+                "tasks_method": INNER_LIST_METHOD,
+                "events_method": DONE_COUNT_METHOD,
+                "calls": 1 + probes + extra_calls,
+                "task_rows_read": probes,
+            },
+            "caveat": DONE_REPORT_CAVEAT,
+        }
+        if not include_items:
+            return result
+        items: list[dict[str, Any]] = []
+        truncated = False
+        calls = 0
+        for row in selected:
+            row["items"] = 0
+            if not row["id"] or row["tasks"] <= 0 or person_id is None:
+                continue
+            page = 0
+            while not truncated:
+                if len(items) >= max_items:
+                    truncated = True
+                    break
+                calls += 1
+                rows, more = decoded_rows(
+                    self.call(
+                        INNER_LIST_METHOD,
+                        tasks_list_params(row["id"], person_id, start, end, page=page, size=DONE_PAGE_SIZE),
+                    )
+                )
+                for raw in rows:
+                    view = task_item_view(raw, row["name"])
+                    if view is None:
+                        continue
+                    if len(items) < max_items:
+                        items.append(view)
+                        row["items"] += 1
+                    else:
+                        truncated = True
+                if not rows or not has_more_rows(more) or truncated:
+                    break
+                page += 1
+            row["items_match_count"] = None if truncated else row["items"] == row["tasks"]
+        result["items"] = items
+        result["items_count"] = len(items)
+        result["items_truncated"] = truncated
+        result["api"]["calls"] = 1 + probes + extra_calls + calls
+        result["api"]["list_pages_read"] = calls
+        return result
+
     # ---- work plans and projects ----
 
     def list_work_plans(self, planning_object: int, date_from: str, date_to: str) -> dict[str, Any]:
@@ -4835,7 +5287,7 @@ def transport_security_for(allowed_hosts: list[str]) -> TransportSecuritySetting
 @mcp.tool(annotations=_READ_ONLY, structured_output=False, title="List Saby work plans")
 @_guard
 def list_work_plans(planning_object: int, date_from: str, date_to: str) -> dict[str, Any]:
-    """Work plans (планы работ) of one planning object (for example 900 «Команда») for a period.
+    """Work plans (планы работ) of one planning object (for example 977 «Списки») for a period.
 
     Dates are YYYY-MM-DD. Reads the internal «ПланРабот.СписокПланов» of the page «Планы».
     Returns plan id, name, period, percent done and the days planned against the calendar.
@@ -4887,6 +5339,44 @@ def work_calendar(date_from: str, date_to: str) -> dict[str, Any]:
     """Working days and days off between two dates (YYYY-MM-DD) from the business calendar."""
 
     return get_client().work_calendar(date_from=date_from, date_to=date_to)
+
+
+@mcp.tool(annotations=_READ_ONLY, structured_output=False, title="Saby task report")
+@_guard
+def task_report(
+    report: str = DONE_REPORT,
+    year: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    regulations: list[str] | None = None,
+    include_items: bool = False,
+    max_items: int = 500,
+    employee_id: int | None = None,
+) -> dict[str, Any]:
+    """Reports over your Saby tasks. Pick the kind with `report`.
+
+    «done_by_regulation»: how many distinct TASKS (not transitions) you completed a step in («Задачи/Выполненные»),
+    per regulation, in a period; regulations is required, for example ["Ошибка", "Ошибка на стенде"], year=2026.
+    Pass `year` or date_from/date_to (YYYY-MM-DD, inclusive). Result: per regulation `tasks` (unique tasks) and
+    `events` (steps; events >= tasks), plus total_tasks and total_events. The task count does not download the list
+    (it probes one-row pages, about 2*log2(N) calls). include_items=true also lists the tasks (at most `max_items`)
+    and checks the list length against the count; leave it false when only the numbers are needed.
+    Deleted documents never count in `tasks`; `deleted_tasks` shows how many were left out, and `events` already has
+    the steps of deleted tasks taken out (`deleted_events`). `employee_id` (the person id, as in
+    list_employee_projects) makes the report for that employee: only `tasks` and `deleted_tasks` are given, `events`
+    are null because the step counter exists only for the signed-in user.
+    """
+
+    return get_client().task_report(
+        report=report,
+        year=year,
+        date_from=date_from,
+        date_to=date_to,
+        regulations=regulations,
+        include_items=include_items,
+        max_items=max_items,
+        employee_id=employee_id,
+    )
 
 
 def build_http_app(
