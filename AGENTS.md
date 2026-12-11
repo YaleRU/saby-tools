@@ -58,3 +58,7 @@ vpn-wait-down 30
   Не печатайте их, не кладите в репозиторий и в mcp.json.
 - Сеть Тензора (Jenkins, s.tensor.ru) доступна только через VPN. Перед работой: `saby-tools doctor`.
 - VPN на Linux: `saby-vpn up` → при `need_otp` спросить у пользователя одноразовый код → `saby-vpn otp <код>` → `saby-vpn wait`.
+- Не вызывайте методы боевых сервисов (online.sbis.ru, online.saby.ru) с угаданными или перебираемыми значениями параметров:
+  ошибки попадают в боевые логи. Сначала найдите допустимые значения в исходниках.
+- Jenkins с веткой автотестов: задайте `tests_platform_tests=<ветка platform_tests>`, а `atf_platform_tests` оставьте пустым,
+  иначе сборка падает с «branch not found in autotests/atf». Если упали юнит-тесты, ATF-стадия не запускается.
