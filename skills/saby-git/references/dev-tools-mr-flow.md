@@ -56,4 +56,4 @@
 | Защита | нет предпросмотра | сначала `preview_merge_request`, запись только с `confirm=true` | при `confirm=false` показывает вызов и ничего не пишет; запись только с `confirm=true` |
 
 `create_merge_request` и dev-tools — два разных пути одного сервиса automerge-facade. Заменять один другим без проверки нельзя: их сопоставили только по коду.
-`create_merge_request_document` повторяет вызов dev-tools. Его не вызывают для задачи, у которой документ «Merge request» и MR уже созданы: Saby создаст второй документ и второй набор MR. Ссылки в уже созданный документ записывает `save_merge_request_links`.
+`create_merge_request_document` повторяет вызов dev-tools. Если GitLab MR уже открыт вручную, он подхватывает существующий MR. Его не вызывают для задачи, у которой документ «Merge request» и MR уже созданы: Saby создаст второй документ и второй набор MR. Ссылки в уже созданный документ записывает `save_merge_request_links`.

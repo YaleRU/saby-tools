@@ -142,3 +142,7 @@ npx wasaby-cli startServer
 - Run → Edit Configurations → Templates → Jest
 - **Jest package**: путь до `wasaby-cli` из `node_modules`
 - **Jest options**: `runUnitTests --ide=WebStorm`
+
+### Jest падает в setupRequireJs
+
+Если локальный Jest падает в `setupRequireJs`, проверьте `contents.json` в корне собранного приложения (`application`): после неполной сборки его может не быть. Скопируйте его из прошлой сборки. После обновления эталона размеров скопируйте новый `baseline.json` в `application`: тест читает копию из сборки.
