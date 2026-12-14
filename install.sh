@@ -20,7 +20,7 @@ fi
 uv --version
 uv python install 3.13 >/dev/null 2>&1 || true
 
-step "Node.js (для mcp-remote: Jenkins и tensor-search)"
+step "Node.js (для mcp-remote: Jenkins, tensor-search и sabyverter)"
 if command -v npx >/dev/null; then node --version; else echo "Node.js не найден: поставьте Node 20+ (https://nodejs.org или пакетный менеджер)."; fi
 
 step "Команды в ~/.local/bin"

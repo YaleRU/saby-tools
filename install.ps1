@@ -19,7 +19,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 uv --version
 uv python install 3.13 | Out-Null
 
-Step "Node.js (для mcp-remote: Jenkins и tensor-search)"
+Step "Node.js (для mcp-remote: Jenkins, tensor-search и sabyverter)"
 if (Get-Command npx -ErrorAction SilentlyContinue) { node --version }
 else { Write-Host "Node.js не найден: winget install OpenJS.NodeJS.LTS" -ForegroundColor Yellow }
 

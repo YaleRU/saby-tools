@@ -8,7 +8,7 @@
   saby-tools ca-fetch [HOST]      скачать цепочку корпоративного CA Тензора (нужен VPN)
   saby-tools mcp-config [--client cursor|claude|vscode] [--write [PATH]]
                                   сгенерировать конфиг MCP-клиента (без секретов внутри)
-  saby-tools run-mcp saby|jenkins|tensor-search [--http]
+  saby-tools run-mcp saby|jenkins|tensor-search|sabyverter [--http]
                                   запустить MCP-сервер (это команда для mcp.json)
   saby-tools jenkins TOOL [JSON]  вызвать инструмент Jenkins MCP
   saby-tools doctor               проверить всё и подсказать, что чинить
@@ -30,7 +30,7 @@ from pathlib import Path
 
 import sabycfg
 
-SERVERS = ("saby-tasks", "jenkins", "tensor-search")
+SERVERS = ("saby-tasks", "jenkins", "tensor-search", "sabyverter")
 
 
 # ---------------------------------------------------------------- init / set / show
@@ -213,7 +213,7 @@ def _run(argv: list[str], env: dict) -> int:
 
 def cmd_run_mcp(args: list[str]) -> int:
     if not args or args[0] not in SERVERS + ("saby",):
-        print("usage: saby-tools run-mcp saby-tasks|jenkins|tensor-search [--http]", file=sys.stderr)
+        print("usage: saby-tools run-mcp saby-tasks|jenkins|tensor-search|sabyverter [--http]", file=sys.stderr)
         return 64
     name = "saby-tasks" if args[0] == "saby" else args[0]
     s = sabycfg.load_settings()
@@ -246,6 +246,9 @@ def cmd_run_mcp(args: list[str]) -> int:
         env["SABY_TOOLS_JENKINS_AUTH"] = "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()
         return _run(["npx", "-y", "mcp-remote", s["JENKINS_MCP_URL"], "--transport", "http-only",
                      "--header", "Authorization:${SABY_TOOLS_JENKINS_AUTH}"], env)
+    if name == "sabyverter":
+        # conv.tensor.ru: без авторизации, конфиг с сайта сервиса — {"mcpServers": {"sabyverter": {"url": "https://conv.tensor.ru/mcp"}}}
+        return _run(["npx", "-y", "mcp-remote", s["SABYVERTER_MCP_URL"], "--transport", "http-only"], env)
     return _run(["npx", "-y", "mcp-remote", s["TENSOR_SEARCH_MCP_URL"], "--transport", "http-only"], env)
 
 
@@ -267,7 +270,7 @@ def cmd_doctor(args: list[str]) -> int:
         print(f"[{level:4}] {what}" + (f"  → {hint}" if hint else ""))
 
     rep("OK" if sys.version_info >= (3, 11) else "FAIL", f"Python {sys.version.split()[0]}")
-    for tool, why in (("uv", "запуск saby-mcp"), ("node", "Jenkins/tensor-search MCP"), ("npx", "mcp-remote")):
+    for tool, why in (("uv", "запуск saby-mcp"), ("node", "Jenkins/tensor-search/sabyverter MCP"), ("npx", "mcp-remote")):
         rep("OK" if shutil.which(tool) else ("FAIL" if tool == "uv" else "WARN"), f"{tool}: {shutil.which(tool) or 'нет'}",
             "" if shutil.which(tool) else f"нужен для: {why}")
     rep("OK" if sabycfg.config_file().exists() else "WARN", f"config: {sabycfg.config_file()}",
@@ -286,7 +289,7 @@ def cmd_doctor(args: list[str]) -> int:
         "" if ca else "saby-tools ca-fetch (при поднятом VPN); на Windows CA обычно уже в системном хранилище")
 
     vpn_ok = True
-    for url in (s["JENKINS_URL"], s["TENSOR_SEARCH_MCP_URL"]):
+    for url in (s["JENKINS_URL"], s["TENSOR_SEARCH_MCP_URL"], s["SABYVERTER_MCP_URL"]):
         host = urllib.parse.urlparse(url).hostname
         try:
             ip = socket.gethostbyname(host)

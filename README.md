@@ -10,12 +10,13 @@
 | **saby-tasks** (`saby-mcp/`) | MCP-сервер для online.saby.ru: ваши задачи, вехи, диалоги (чтение сообщений без отметки «прочитано»), календарь, планы работ и проекты. Почти всё только читает; пишут четыре инструмента, все только с `confirm=true` и с предпросмотром: `create_merge_request` (создать MR с доброской и сохранить ссылки в документ), `create_merge_request_document` (создать документ и MR способом dev-tools), `save_merge_request_links` (записать ссылки на MR в существующий документ) и `add_task_to_milestone` (включить задачу в веху). Задачи, диалоги и планы сервер не создаёт и не меняет. Вход по логину и паролю, при необходимости — код из SMS. Подробно: [saby-mcp/README.md](saby-mcp/README.md). |
 | **jenkins** | Официальный Jenkins MCP на `https://ci-platform.sbis.ru/mcp-server/mcp` (сборки, логи, тесты). Подключается через `mcp-remote` с вашим пользователем и API-токеном Jenkins. |
 | **tensor-search** | Поиск по коду Тензора `https://s.tensor.ru/mcp` (`search_code`, `get_branches`, `get_extensions`). |
+| **sabyverter** | Внутренний конвертер документов Тензора `https://conv.tensor.ru/mcp` (один инструмент `convert_document`). Переводит документы между форматами sabydoc, md, txt, docx, html, odt, pdf в любую сторону, внутри корпоративного контура. Загруженные и готовые файлы хранятся 1–2 часа, иногда меньше. Вход не нужен. |
 | **jenkins-wait** | Скрипт: сам опрашивает сборку и завершается, когда она закончилась. Агент запускает его в фоне и не тратит токены на ожидание. |
 | **vpn-wait-down** | Linux: скрипт ждёт, пока VPN отвалится, и завершается. Агент запускает его в фоне и не проверяет VPN по расписанию. |
 | **saby-vpn** | Linux: OpenVPN (при необходимости через Stunnel) с одноразовым кодом, split routing `10.0.0.0/8` и split DNS. Windows: проверка сети и запуск штатного клиента / DualVpn. |
 | **saby-tools** | CLI: `init`, `doctor`, `mcp-config`, `ca-fetch`, `run-mcp`, `jenkins`. |
 
-Сетевые части (Jenkins, tensor-search) доступны только из сети Тензора, то есть через VPN.
+Сетевые части (Jenkins, tensor-search, sabyverter) доступны только из сети Тензора, то есть через VPN.
 
 ## Что нужно заранее
 
@@ -49,7 +50,7 @@ cd saby-tools
 Установщик можно запускать повторно — он делает только недостающее:
 ставит uv и Python 3.13, добавляет `saby-tools`, `jenkins-wait`, `saby-vpn` в PATH,
 спрашивает логины/пароли/токены (`saby-tools init`), скачивает корпоративный CA (если VPN поднят),
-с флагом `-Cursor`/`--cursor` прописывает три сервера в `~/.cursor/mcp.json` (старый файл сохраняется как `.bak`,
+с флагом `-Cursor`/`--cursor` прописывает четыре сервера в `~/.cursor/mcp.json` (старый файл сохраняется как `.bak`,
 чужие серверы не трогаются) и запускает `saby-tools doctor`.
 
 Установщик также кладёт навыки ИИ-агента из `skills/` в `~/.cursor/skills/<имя>/` (Windows: `%USERPROFILE%\.cursor\skills\<имя>\`),
@@ -102,7 +103,8 @@ saby-tools mcp-config --client claude --write  # дописать в claude_desk
   "mcpServers": {
     "saby-tasks":    {"command": "uv", "args": ["run", "--no-project", "--quiet", "--python", "3.13", "C:/src/saby-tools/tools/saby_tools.py", "run-mcp", "saby-tasks"]},
     "jenkins":       {"command": "uv", "args": ["run", "--no-project", "--quiet", "--python", "3.13", "C:/src/saby-tools/tools/saby_tools.py", "run-mcp", "jenkins"]},
-    "tensor-search": {"command": "uv", "args": ["run", "--no-project", "--quiet", "--python", "3.13", "C:/src/saby-tools/tools/saby_tools.py", "run-mcp", "tensor-search"]}
+    "tensor-search": {"command": "uv", "args": ["run", "--no-project", "--quiet", "--python", "3.13", "C:/src/saby-tools/tools/saby_tools.py", "run-mcp", "tensor-search"]},
+    "sabyverter":    {"command": "uv", "args": ["run", "--no-project", "--quiet", "--python", "3.13", "C:/src/saby-tools/tools/saby_tools.py", "run-mcp", "sabyverter"]}
   }
 }
 ```
@@ -215,7 +217,7 @@ jenkins-wait wait   'https://ci-platform.sbis.ru/job/…/12/'   # можно URL
 saby-tools doctor
 ```
 
-Проверяет uv, Node.js, настройки, CA, доступность ci-platform.sbis.ru и s.tensor.ru и `whoAmI` в Jenkins MCP.
+Проверяет uv, Node.js, настройки, CA, доступность ci-platform.sbis.ru, s.tensor.ru и conv.tensor.ru и `whoAmI` в Jenkins MCP.
 Тесты репозитория: `uv run --no-project --python 3.13 -m unittest discover -s tests`;
 тесты saby-mcp: `cd saby-mcp && uv run --no-project --python 3.13 --with "mcp>=2.3,<3" python -m unittest test_server`.
 

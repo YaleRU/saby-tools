@@ -156,7 +156,7 @@ class ConfigTests(unittest.TestCase):
 class McpConfigTests(unittest.TestCase):
     def test_no_secrets_and_merge(self):
         gen = saby_tools.mcp_config("cursor")
-        self.assertEqual(set(gen["mcpServers"]), {"saby-tasks", "jenkins", "tensor-search"})
+        self.assertEqual(set(gen["mcpServers"]), {"saby-tasks", "jenkins", "tensor-search", "sabyverter"})
         text = json.dumps(gen)
         for bad in ("PASSWORD", "TOKEN", "Basic ", "Bearer "):
             self.assertNotIn(bad, text)

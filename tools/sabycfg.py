@@ -16,6 +16,7 @@ DEFAULTS = {
     "JENKINS_URL": "https://ci-platform.sbis.ru",
     "JENKINS_MCP_URL": "https://ci-platform.sbis.ru/mcp-server/mcp",
     "TENSOR_SEARCH_MCP_URL": "https://s.tensor.ru/mcp",
+    "SABYVERTER_MCP_URL": "https://conv.tensor.ru/mcp",
     "SABY_MCP_PYTHON": "3.13",
 }
 
