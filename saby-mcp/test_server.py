@@ -630,6 +630,77 @@ class ReadTests(unittest.TestCase):
             client.get_task("  ")
         self.assertEqual(transport.calls, [])
 
+    LINK_GUID = "01a24131-87ef-71ec-bbb7-3fe48fcc160b"
+
+    def _not_found(self) -> tuple[int, Any]:
+        return 200, {"jsonrpc": "2.0", "error": {"code": -32000, "message": "Не найден документ с идентификатором 'x'"}, "id": 1}
+
+    def test_link_is_resolved_to_the_document_id_and_read_by_primary_key(self) -> None:
+        links = (
+            f"https://online.saby.ru/opendoc.html?guid={self.LINK_GUID}&client=3",
+            f"https://online.sbis.ru/opendoc.html?guid={self.LINK_GUID.upper()}&client=3",
+            f"https://online.saby.ru/doc/{self.LINK_GUID}",
+        )
+        for link in links:
+            client, transport = client_with([envelope(645180770), envelope({"Документ": document()})])
+            detail = client.get_task(f"  {link} ")
+            find, read = (call["body"] for call in transport.calls)
+            self.assertEqual(find["method"], "Документооборот.НайтиПоИдентификатору")
+            self.assertEqual(find["params"], {"вхИД": self.LINK_GUID})
+            self.assertEqual(read["method"], "СБИС.ПрочитатьДокумент")
+            self.assertEqual(read["params"], {"Документ": {"ПервичныйКлюч": "645180770"}})
+            self.assertEqual(detail["description"], "падает выгрузка")
+            self.assertEqual(detail["lookup"], {"by": "link", "guid": self.LINK_GUID, "document_id": 645180770})
+
+    def test_numeric_document_id_is_read_by_primary_key(self) -> None:
+        client, transport = client_with([envelope({"Документ": document()})])
+        detail = client.get_task(" 645180770 ")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0]["body"]["params"], {"Документ": {"ПервичныйКлюч": "645180770"}})
+        self.assertEqual(detail["lookup"], {"by": "document_id", "document_id": 645180770})
+
+    def test_bare_guid_tries_the_api_identifier_first(self) -> None:
+        client, transport = client_with([envelope({"Документ": document()})])
+        detail = client.get_task(self.LINK_GUID)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0]["body"]["params"], {"Документ": {"Идентификатор": self.LINK_GUID}})
+        self.assertNotIn("lookup", detail)
+
+    def test_bare_guid_falls_back_to_the_link_lookup_when_not_found(self) -> None:
+        client, transport = client_with([self._not_found(), envelope(645180770), envelope({"Документ": document()})])
+        detail = client.get_task(self.LINK_GUID)
+        methods = [call["body"]["method"] for call in transport.calls]
+        self.assertEqual(methods, ["СБИС.ПрочитатьДокумент", "Документооборот.НайтиПоИдентификатору", "СБИС.ПрочитатьДокумент"])
+        self.assertEqual(detail["lookup"]["by"], "guid")
+
+    def test_bare_guid_does_not_fall_back_on_other_errors(self) -> None:
+        client, transport = client_with(
+            [(200, {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Внутренняя ошибка сервера."}, "id": 1})]
+        )
+        with self.assertRaises(SabyApiError):
+            client.get_task(self.LINK_GUID)
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_unknown_guid_is_an_error(self) -> None:
+        for answer in (None, 0, "x"):
+            client, transport = client_with([envelope(answer)])
+            with self.assertRaises(SabyApiError) as caught:
+                client.get_task(f"https://online.saby.ru/doc/{self.LINK_GUID}")
+            self.assertIn("no document", str(caught.exception))
+            self.assertEqual(len(transport.calls), 1)
+
+    def test_link_without_a_guid_is_rejected(self) -> None:
+        client, transport = client_with([])
+        with self.assertRaises(ValueError):
+            client.get_task("https://online.saby.ru/")
+        self.assertEqual(transport.calls, [])
+
+    def test_find_method_is_a_read_only_method_sent_on_the_service_url(self) -> None:
+        self.assertIn("Документооборот.НайтиПоИдентификатору", READ_ONLY_METHODS)
+        client, transport = client_with([envelope(7), envelope({"Документ": document()})])
+        client.get_task(f"https://online.saby.ru/doc/{self.LINK_GUID}")
+        self.assertTrue(transport.calls[0]["url"].endswith("/service/"))
+
 
 class CompletedTests(unittest.TestCase):
     def _now(self) -> datetime:
@@ -1092,6 +1163,7 @@ class GuardTests(unittest.TestCase):
                 "MergeRequest.ChangeMileNameByVerId",
                 "MergeRequest.CheckBranches",
                 "Веха.НайтиВехиДокумента",
+                "Документооборот.НайтиПоИдентификатору",
                 "ФЭД.Получить",
             },
         )

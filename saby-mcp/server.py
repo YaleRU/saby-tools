@@ -171,6 +171,13 @@ MR_WRITE_METHODS = frozenset({TASK_CARD_METHOD, LINKED_DOC_METHOD, MR_CREATE_MET
 MILESTONE_DOC_READ_METHOD = "Веха.НайтиВехиДокумента"
 MILESTONE_DOC_WRITE_METHOD = "Веха.ЗаписатьВехуДокумента"
 MILESTONE_WRITE_METHODS = frozenset({MILESTONE_DOC_WRITE_METHOD})
+# «Документооборот.НайтиПоИдентификатору» is a read-only lookup. dev-tools (sbis/dev-tools, src/online/task.js) calls it
+# first for a task link: params {"вхИД": <guid from the link>} on /service/. The result is the numeric document id
+# (@Документ). The link guid (ИдентификаторДокумента) is NOT the "Идентификатор" of «СБИС.ПрочитатьДокумент».
+# Saby's own services then read the card with «СБИС.ПрочитатьДокумент» and {"ПервичныйКлюч": str(@Документ)}
+# (bigdata/stats-cloud incident.py, integration/online integration.py), so get_task does the same.
+DOC_FIND_METHOD = "Документооборот.НайтиПоИдентификатору"
+BARE_GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # «ФЭД.Получить» reads the form model of the «merge request.xml» file version (the page calls it when it
 # opens an MR document). The MR links live in the GIT rows of its «Доброска» record.
 FED_READ_METHOD = "ФЭД.Получить"
@@ -191,7 +198,7 @@ WRITE_METHODS = MR_WRITE_METHODS | MILESTONE_WRITE_METHODS | MR_LINK_WRITE_METHO
 AUTOMERGE_METHODS = frozenset({MR_CHECK_BRANCHES_METHOD, MR_CREATE_METHOD, MR_CREATE_DOC_METHOD})
 MESSAGE_SERVICE_METHODS = frozenset({DIALOG_LIST_METHOD, MESSAGE_LIST_METHOD})
 INTERNAL_METHODS = (
-    INTERNAL_METHODS | {MESSAGE_LIST_METHOD, MILESTONE_DOC_READ_METHOD, FED_READ_METHOD} | MR_READ_METHODS | WRITE_METHODS
+    INTERNAL_METHODS | {MESSAGE_LIST_METHOD, MILESTONE_DOC_READ_METHOD, FED_READ_METHOD, DOC_FIND_METHOD} | MR_READ_METHODS | WRITE_METHODS
 )
 MR_DEFAULT_SERVICES = ("online",)
 MAX_MR_LINKS = 50
@@ -227,6 +234,7 @@ READ_ONLY_METHODS = frozenset(
         *PLAN_METHODS,
         MESSAGE_LIST_METHOD,
         MILESTONE_DOC_READ_METHOD,
+        DOC_FIND_METHOD,
         FED_READ_METHOD,
         *MR_READ_METHODS,
     }
@@ -3555,12 +3563,46 @@ class SabyClient:
             "caveat": LIST_CAVEAT,
         }
 
+    def find_document_id(self, guid: str) -> int:
+        """Numeric document id (@Документ) of a link guid (ИдентификаторДокумента), as dev-tools resolves it."""
+
+        result = self.call(DOC_FIND_METHOD, {"вхИД": guid})
+        if isinstance(result, str) and result.strip().isdigit():
+            result = int(result.strip())
+        if isinstance(result, bool) or not isinstance(result, int) or result <= 0:
+            raise SabyApiError(f"Saby found no document for guid {guid}.")
+        return result
+
+    def _read_document(self, key: str, value: str) -> dict[str, Any]:
+        return task_detail(one_document(self.call("СБИС.ПрочитатьДокумент", {"Документ": {key: value}})))
+
     def get_task(self, task_id: str) -> dict[str, Any]:
+        """Read one document by link, guid, numeric document id or the Идентификатор from list_my_tasks."""
+
         ident = task_id.strip()
         if not ident:
             raise ValueError("task_id is required.")
-        result = self.call("СБИС.ПрочитатьДокумент", {"Документ": {"Идентификатор": ident}})
-        return task_detail(one_document(result))
+        if ident.startswith(("http://", "https://")):
+            return self._read_by_guid(doc_guid_of(ident), "link")
+        if ident.isdigit():
+            detail = self._read_document("ПервичныйКлюч", ident)
+            detail["lookup"] = {"by": "document_id", "document_id": int(ident)}
+            return detail
+        if BARE_GUID_RE.match(ident):
+            # A bare guid is either the API Идентификатор (list_my_tasks) or the guid of a link.
+            try:
+                return self._read_document("Идентификатор", ident)
+            except SabyApiError as exc:
+                if "Не найден документ" not in str(exc):
+                    raise
+                return self._read_by_guid(ident.lower(), "guid")
+        return self._read_document("Идентификатор", ident)
+
+    def _read_by_guid(self, guid: str, source: str) -> dict[str, Any]:
+        document_id = self.find_document_id(guid)
+        detail = self._read_document("ПервичныйКлюч", str(document_id))
+        detail["lookup"] = {"by": source, "guid": guid, "document_id": document_id}
+        return detail
 
     def list_completed_since(
         self,
@@ -5067,7 +5109,17 @@ def list_milestones(
 )
 @_guard
 def get_task(task_id: str) -> dict[str, Any]:
-    """Full read of one task by its Saby document id (Документ.Идентификатор).
+    """Full read of one task by a link, a guid, a numeric document id or the id from list_my_tasks.
+
+    task_id may be:
+    - a link to the task: https://online.saby.ru/opendoc.html?guid=<guid>&client=3, the same on
+      online.sbis.ru, or https://online.saby.ru/doc/<guid>;
+    - the guid from such a link;
+    - the numeric document id (@Документ);
+    - the id of list_my_tasks (Документ.Идентификатор).
+    A link or guid is resolved to the numeric id with Документооборот.НайтиПоИдентификатору (the call dev-tools
+    makes), then read with СБИС.ПрочитатьДокумент by ПервичныйКлюч; the answer then has a lookup field.
+    Any task works, not only the tasks of the signed-in user; Saby still applies its access rights.
 
     Uses СБИС.ПрочитатьДокумент. Description is Примечание. Comments are the
     Комментарий fields of Событие. Also returns deadline, author, responsible,
