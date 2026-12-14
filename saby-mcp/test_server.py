@@ -2887,5 +2887,45 @@ class TaskReportTests(unittest.TestCase):
         self.assertEqual(fake.calls, [])
 
 
+class TimeoutRetryTest(unittest.TestCase):
+    """A read gets one retry after a timeout; a write is sent only once."""
+
+    def scripted(self, script: list[Any]) -> tuple[SabyClient, ScriptedTransport]:
+        client, transport = client_with([])
+        transport.script = list(script)
+        original = transport.post
+
+        def post(url: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[int, Any]:
+            if transport.script and isinstance(transport.script[0], Exception):
+                transport.calls.append({"url": url, "body": body, "headers": dict(headers)})
+                raise transport.script.pop(0)
+            return original(url, body, headers)
+
+        transport.post = post  # type: ignore[method-assign]
+        return client, transport
+
+    def test_read_is_retried_once(self) -> None:
+        client, transport = self.scripted([server.SabyTimeoutError("slow"), envelope({"ok": 1})])
+        self.assertEqual(client.call("СБИС.ПрочитатьДокумент", {"Документ": {"Идентификатор": "x"}}), {"ok": 1})
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_second_timeout_is_raised(self) -> None:
+        client, transport = self.scripted([server.SabyTimeoutError("slow"), server.SabyTimeoutError("slow")])
+        with self.assertRaises(SabyApiError):
+            client.call("СБИС.ПрочитатьДокумент", {"Документ": {"Идентификатор": "x"}})
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_write_is_not_retried(self) -> None:
+        client, transport = self.scripted([server.SabyTimeoutError("slow")])
+        client._write_scope = True
+        client._write_method = server.MR_CREATE_DOC_METHOD
+        with self.assertRaises(SabyApiError):
+            client._post(server.MR_CREATE_DOC_METHOD, {}, session_id="sid")
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_default_timeout_is_20_seconds(self) -> None:
+        self.assertEqual(server.UrllibTransport().timeout, 20.0)
+
+
 if __name__ == "__main__":
     unittest.main()

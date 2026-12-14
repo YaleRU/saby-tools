@@ -387,6 +387,10 @@ class SabyApiError(SabyError):
     """The service answered, and the answer is not a usable result."""
 
 
+class SabyTimeoutError(SabyApiError):
+    """Saby did not answer within the transport timeout."""
+
+
 class Transport(Protocol):
     def post(
         self, url: str, body: dict[str, Any], headers: dict[str, str]
@@ -395,7 +399,7 @@ class Transport(Protocol):
 
 
 class UrllibTransport:
-    def __init__(self, timeout: float = 45.0) -> None:
+    def __init__(self, timeout: float = 20.0) -> None:
         self.timeout = timeout
 
     def post(
@@ -410,7 +414,11 @@ class UrllibTransport:
         except urllib.error.HTTPError as exc:
             raw = exc.read()
             status = exc.code
+        except TimeoutError as exc:
+            raise SabyTimeoutError(f"Saby did not answer in {self.timeout:g} s.") from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise SabyTimeoutError(f"Saby did not answer in {self.timeout:g} s.") from exc
             raise SabyApiError(f"Could not reach Saby: {exc.reason}") from exc
         text = raw.decode("utf-8", errors="replace")
         try:
@@ -4427,12 +4435,19 @@ class SabyClient:
             url = self.config.internal_url
         else:
             url = self.config.service_url
-        try:
-            return self.transport.post(url, body, headers)
-        except SabyError:
-            raise
-        except Exception as exc:
-            raise SabyApiError(f"Could not reach Saby: {exc}") from exc
+        # One retry after a timeout, only for reads: a write or a login step (SMS) must not be sent twice.
+        attempts = 1 if method in WRITE_METHODS or method in AUTH_METHODS else 2
+        for attempt in range(attempts):
+            try:
+                return self.transport.post(url, body, headers)
+            except SabyTimeoutError:
+                if attempt + 1 == attempts:
+                    raise
+            except SabyError:
+                raise
+            except Exception as exc:
+                raise SabyApiError(f"Could not reach Saby: {exc}") from exc
+        raise AssertionError("unreachable")
 
     def _ensure_allowed(self, method: str) -> None:
         if method in WRITE_METHODS and getattr(self, "_write_scope", False) and getattr(self, "_write_method", None) == method:
